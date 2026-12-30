@@ -1,5 +1,5 @@
 // Writes src/font/characters.h for "make characters", from the folder with the data files of
-// the Unicode standard.
+// the Unicode standard, and one with what the makers of the universal shaping engine add to them.
 #include "font/unicode.h"
 #include <algorithm>
 #include <cstdio>
@@ -15,7 +15,7 @@
 
 using namespace gesso::font;
 
-static std::string folder;
+static std::string folder, additions;
 constexpr char32_t all = 0x110000;
 
 static std::string trimmed(const std::string &s) {
@@ -27,12 +27,13 @@ static std::string trimmed(const std::string &s) {
 // that say what characters without an own line have.
 using Visit = std::function<void(char32_t, char32_t, const std::vector<std::string> &)>;
 static void read(const std::string &name, const Visit &visit, bool missing = false) {
-    std::ifstream file(folder + "/" + name);
+    std::ifstream file(name.find("-Additional") == name.npos ? folder + "/" + name : additions + "/" + name);
     if (!file) { std::cerr << "cannot read " << name << "\n"; std::exit(1); }
     const std::string mark = "# @missing: ";
     for (std::string line; std::getline(file, line);) {
         if (missing && line.starts_with(mark)) line = line.substr(mark.size());
         line = line.substr(0, line.find('#'));
+        for (std::size_t at; (at = line.find("\u00a0")) != line.npos;) line.replace(at, 2, " "); // in one of the additions
         std::vector<std::string> fields;
         std::istringstream in(line);
         for (std::string f; std::getline(in, f, ';');) fields.push_back(trimmed(f));
@@ -50,12 +51,16 @@ template <class T> static T named(const std::map<std::string, T> &names, const s
 
 struct Properties {
     std::string script = "Zyyy", general = "Cn", block, syllabic, positional;
+    std::string universal_syllabic = "Other", universal_positional = "NA"; // with the additions
+    std::string joining_type;
+    bool ignorable = false, in_data = false;
     int combining = 0;
     Bidi bidi = Bidi::L;
     Joining joining = Joining::none;
     bool has_joining = false;
     Role role = Role::other;
     Slot slot = Slot::end;
+    Part part = Part::O;
     int picture = 0;
 };
 
@@ -102,7 +107,8 @@ static void set_role(char32_t c, Properties &p) {
         {"Tone_Mark", Role::nukta}, {"Virama", Role::virama}, {"Visarga", Role::modifier}, {"Vowel", Role::vowel},
         {"Vowel_Dependent", Role::matra}, {"Vowel_Independent", Role::vowel}};
     auto in = [&](char32_t first, char32_t last) { return c >= first && c <= last; };
-    if (!in(0, 0xff) && !in(0x900, 0xd7f) && !in(0x1cd0, 0x1cff) && !in(0x2000, 0x209f) && !in(0xa8e0, 0xa8ff) && !in(0x11301, 0x1133c) && !in(0x25cc, 0x25fe)) return;
+    if (!in(0, 0xff) && !in(0x900, 0xd7f) && !in(0x1cd0, 0x1cff) && !in(0x2000, 0x209f) && !in(0xa8e0, 0xa8ff) && !in(0x11301, 0x1133c) && !in(0x25cc, 0x25fe) &&
+        !in(0x1000, 0x109f) && !in(0x1780, 0x17ff) && !in(0xa9e0, 0xa9ff) && !in(0xaa60, 0xaa7f) && !in(0x116d0, 0x116ff) && !in(0xfe00, 0xfe0f)) return;
     if (!in(0x11301, 0x1133c)) p.role = named(roles, p.syllabic, Role::other);
     if (p.role == Role::modifier && (p.positional.empty() || p.positional == "NA" || p.positional == "Not_Applicable")) p.role = Role::modifier_alone;
     // What the data does not say, as fonts are made for it.
@@ -115,6 +121,17 @@ static void set_role(char32_t c, Properties &p) {
         {0x25fb, Role::placeholder}, {0x25fc, Role::placeholder}, {0x25fd, Role::placeholder}, {0x25fe, Role::placeholder}, {0x25cc, Role::dotted_circle}};
     if (auto s = special.find(c); s != special.end()) p.role = s->second;
     if (in(0x1ce2, 0x1ce8)) p.role = Role::accent;
+    if (p.role == Role::matra && (p.script == "Khmr" || p.script == "Mymr"))
+        p.role = p.positional == "Left" ? Role::vowel_left : p.positional == "Top" || p.positional == "Top_And_Left" ? Role::vowel_above
+               : p.positional == "Bottom" || p.positional == "Top_And_Bottom" || p.positional == "Top_And_Bottom_And_Left" ? Role::vowel_below : Role::vowel_right;
+    static const std::map<Role, std::set<char32_t>> of_khmer_and_burmese = {
+        {Role::ra, {0x179a, 0x1004, 0x101b, 0x105a}}, {Role::robat, {0x17c9, 0x17ca, 0x17cc}}, {Role::khmer_sign, {0x17c6, 0x17cb, 0x17cd, 0x17ce, 0x17cf, 0x17d0, 0x17d1}},
+        {Role::khmer_last, {0x17c7, 0x17c8, 0x17d3, 0x17dd}}, {Role::placeholder, {0x17d9, 0x104a}}, {Role::consonant, {0x104e}}, {Role::accent, {0x1032, 0x1036}},
+        {Role::asat, {0x103a}}, {Role::medial_ha, {0x103e}}, {Role::medial_la, {0x1060}}, {Role::medial_ra, {0x103c}}, {Role::medial_wa, {0x103d, 0x1082}},
+        {Role::medial_ya, {0x103b, 0x105e, 0x105f}}, {Role::tone, {0x1063, 0x1064, 0x1069, 0x106a, 0x106b, 0x106c, 0x106d, 0xaa7b}},
+        {Role::modifier, {0x1038, 0x1087, 0x1088, 0x1089, 0x108a, 0x108b, 0x108c, 0x108d, 0x108f, 0x109a, 0x109b, 0x109c}}};
+    for (auto &[role, set] : of_khmer_and_burmese) if (set.contains(c)) p.role = role;
+    if (in(0xfe00, 0xfe0f)) p.role = Role::variation;
     if (in(0xa8f2, 0xa8f7) || in(0x1ce9, 0x1cec) || in(0x1cee, 0x1cf1)) p.role = Role::symbol;
 
     switch (p.role) {
@@ -128,8 +145,60 @@ static void set_role(char32_t c, Properties &p) {
     }
 }
 
+// Which part of a syllable a character is, by the specification of the universal shaping engine.
+static Part part_of(char32_t c, const Properties &p) {
+    static const std::set<std::string> others = {"Arab", "Laoo", "Samr", "Syrc", "Thai"}; // have their own rules
+    if (!p.in_data || others.contains(p.script)) return Part::O;
+    std::string kind = p.universal_syllabic, where = p.universal_positional;
+    if ((c >= 0xf18 && c <= 0xf19) || (c >= 0xf3e && c <= 0xf3f)) kind = "Vowel_Dependent";
+    if (c >= 0x1ce2 && c <= 0x1ce8) kind = "Cantillation_Mark";
+    if (c == 0x1ced) kind = "Tone_Mark";
+    if (c == 0x11302 || c == 0x11303 || c == 0x114c1) where = "Top";
+    const bool letter = p.general == "Lo", mark = p.general == "Mc" || p.general == "Me" || p.general == "Mn";
+    auto is = [&](std::initializer_list<const char *> kinds) { return std::any_of(kinds.begin(), kinds.end(), [&](const char *k) { return kind == k; }); };
+    auto at = [&](std::initializer_list<const char *> places) { return std::any_of(places.begin(), places.end(), [&](const char *k) { return where == k; }); };
+    auto put = [&](Part above, Part below, Part after, Part before) {
+        if (at({"Top", "Top_And_Bottom", "Top_And_Bottom_And_Right", "Top_And_Right"})) return above;
+        if (at({"Bottom", "Overstruck", "Bottom_And_Right", "Bottom_And_Left"})) return below;
+        if (at({"Left", "Top_And_Left", "Top_And_Left_And_Right", "Left_And_Right", "Top_And_Bottom_And_Left"})) return before;
+        return after;
+    };
+    if (is({"Joiner"}) || (p.ignorable && mark)) return Part::CGJ;
+    if (is({"Number", "Consonant", "Consonant_Head_Letter", "Tone_Letter", "Vowel_Independent"}) || p.joining_type == "C" || p.joining_type == "D" || p.joining_type == "L" || p.joining_type == "R" ||
+        (letter && is({"Avagraha", "Bindu", "Consonant_Final", "Consonant_Medial", "Consonant_Subjoined", "Vowel", "Vowel_Dependent"}))) return Part::B;
+    if (is({"Brahmi_Joining_Number"})) return Part::N;
+    if (is({"Consonant_Placeholder"}) || c == 0x2015 || c == 0x2022 || (c >= 0x25fb && c <= 0x25fe)) return Part::GB;
+    if (is({"Consonant_Final", "Consonant_Succeeding_Repha"})) return put(Part::FAbv, Part::FBlw, Part::FPst, Part::FPst);
+    if (is({"Syllable_Modifier", "Consonant_Final_Modifier"})) return put(Part::FMAbv, Part::FMBlw, Part::FMPst, Part::FMPst);
+    if (is({"Consonant_Medial", "Consonant_Initial_Postfixed"})) return put(Part::MAbv, Part::MBlw, Part::MPst, Part::MPre);
+    if (is({"Nukta", "Gemination_Mark", "Consonant_Killer"})) return put(Part::CMAbv, Part::CMBlw, Part::CMBlw, Part::CMBlw);
+    if (is({"Consonant_Subjoined"})) return Part::SUB;
+    if (is({"Consonant_With_Stacker"})) return Part::CS;
+    if (c == 0xdca) return Part::HVM;
+    if (c == 0x1a60) return Part::Sk;
+    if (is({"Virama"})) return Part::H;
+    if (is({"Number_Joiner"})) return Part::HN;
+    if (is({"Hieroglyph"})) return Part::G;
+    if (is({"Hieroglyph_Joiner"})) return Part::J;
+    if (is({"Hieroglyph_Mirror"})) return Part::HR;
+    if (is({"Hieroglyph_Modifier"})) return Part::HM;
+    if (is({"Hieroglyph_Mark_Begin", "Hieroglyph_Segment_Begin"})) return Part::SB;
+    if (is({"Hieroglyph_Mark_End", "Hieroglyph_Segment_End"})) return Part::SE;
+    if (is({"Invisible_Stacker"})) return Part::IS;
+    if (is({"Non_Joiner"})) return Part::ZWNJ;
+    if (is({"Reordering_Killer"})) return Part::RK;
+    if (is({"Consonant_Preceding_Repha", "Consonant_Prefixed"})) return Part::R;
+    if (is({"Symbol_Modifier"})) return put(Part::SMAbv, Part::SMBlw, Part::SMBlw, Part::SMBlw);
+    if (is({"Pure_Killer", "Vowel", "Vowel_Dependent"})) return put(Part::VAbv, Part::VBlw, Part::VPst, Part::VPre);
+    if (is({"Tone_Mark", "Cantillation_Mark", "Register_Shifter", "Visarga", "Bindu"})) return put(Part::VMAbv, Part::VMBlw, Part::VMPst, Part::VMPre);
+    static const std::set<char32_t> fillers = {0x115f, 0x1160, 0x3164, 0xffa0, 0x1bca0, 0x1bca1, 0x1bca2, 0x1bca3};
+    if ((p.ignorable && kind == "Other" && !fillers.contains(c)) || p.general == "Cn") return Part::WJ;
+    return Part::O;
+}
+
 int main(int, char **argv) {
     folder = argv[1];
+    additions = argv[2];
     std::vector<Properties> characters(all);
     auto range = [&](char32_t first, char32_t last, auto set) { for (char32_t c = first; c <= last && c < all; c++) set(characters[c]); };
 
@@ -148,6 +217,14 @@ int main(int, char **argv) {
     read("IndicSyllabicCategory.txt", [&](char32_t a, char32_t b, const auto &f) { range(a, b, [&](Properties &p) { p.syllabic = f[1]; }); });
     read("IndicPositionalCategory.txt", [&](char32_t a, char32_t b, const auto &f) { range(a, b, [&](Properties &p) { p.positional = f[1]; }); });
 
+    range(0, all - 1, [&](Properties &p) {
+        if (!p.syllabic.empty()) p.universal_syllabic = p.syllabic, p.in_data = true;
+        if (!p.positional.empty()) p.universal_positional = p.positional, p.in_data = true;
+    });
+    read("IndicSyllabicCategory-Additional.txt", [&](char32_t a, char32_t b, const auto &f) { range(a, b, [&](Properties &p) { p.universal_syllabic = f[1]; p.in_data = true; }); });
+    read("IndicPositionalCategory-Additional.txt", [&](char32_t a, char32_t b, const auto &f) { range(a, b, [&](Properties &p) { p.universal_positional = f[1]; p.in_data = true; }); });
+    read("DerivedCoreProperties.txt", [&](char32_t a, char32_t b, const auto &f) { if (f[1] == "Default_Ignorable_Code_Point") range(a, b, [&](Properties &p) { p.ignorable = p.in_data = true; }); });
+
     std::map<std::string, Bidi> bidi = {{"Left_To_Right", Bidi::L}, {"Right_To_Left", Bidi::R}, {"Arabic_Letter", Bidi::AL}, {"European_Terminator", Bidi::ET}};
     const char *names[] = {"L", "R", "AL", "EN", "ES", "ET", "AN", "CS", "NSM", "BN", "B", "S", "WS", "ON", "LRE", "LRO", "RLE", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"};
     for (int i = 0; i < 23; i++) bidi[names[i]] = static_cast<Bidi>(i);
@@ -162,7 +239,7 @@ int main(int, char **argv) {
     read("ArabicShaping.txt", [&](char32_t a, char32_t b, const auto &f) {
         static const std::map<std::string, Joining> joining = {{"U", Joining::none}, {"L", Joining::left}, {"R", Joining::right}, {"D", Joining::both}, {"C", Joining::both}, {"T", Joining::transparent}};
         Joining j = f[3] == "ALAPH" ? Joining::alaph : f[3] == "DALATH RISH" ? Joining::dalath : joining.at(f[2]);
-        range(a, b, [&](Properties &p) { p.joining = j; p.has_joining = true; });
+        range(a, b, [&](Properties &p) { p.joining = j; p.has_joining = p.in_data = true; p.joining_type = f[2]; });
     });
 
     auto kind = [](const std::string &g) {
@@ -176,19 +253,20 @@ int main(int, char **argv) {
     std::vector<std::string> used = {"Zyyy", "Zinh"};
     std::map<std::string, int> number = {{"Zyyy", 0}, {"Zinh", 1}};
     std::printf("// Made by \"make characters\" from the data files of the Unicode standard.\n#pragma once\n#include <cstdint>\n\nnamespace gesso::font {\n\n"
-                "struct CharacterRange { // up to the first one of the next\n    char32_t first;\n    std::uint8_t script, kind, combining, bidi, joining, role, slot, picture;\n};\nconstexpr CharacterRange character_ranges[] = {");
-    std::tuple<int, int, int, int, int, int, int, int> last{-1, 0, 0, 0, 0, 0, 0, 0};
+                "struct CharacterRange { // up to the first one of the next\n    char32_t first;\n    std::uint8_t script, kind, combining, bidi, joining, role, slot, part, picture;\n};\nconstexpr CharacterRange character_ranges[] = {");
+    std::tuple<int, int, int, int, int, int, int, int, int> last{-1, 0, 0, 0, 0, 0, 0, 0, 0};
     int n = 0;
     for (char32_t c = 0; c < all; c++) {
         Properties &p = characters[c];
         set_role(c, p);
+        p.part = part_of(c, p);
         if (!number.contains(p.script)) { number[p.script] = static_cast<int>(used.size()); used.push_back(p.script); }
         if (!p.has_joining && (p.general == "Mn" || p.general == "Me" || p.general == "Cf")) p.joining = Joining::transparent;
-        std::tuple now{number[p.script], static_cast<int>(kind(p.general)), p.combining, static_cast<int>(p.bidi), static_cast<int>(p.joining), static_cast<int>(p.role), static_cast<int>(p.slot), p.picture};
+        std::tuple now{number[p.script], static_cast<int>(kind(p.general)), p.combining, static_cast<int>(p.bidi), static_cast<int>(p.joining), static_cast<int>(p.role), static_cast<int>(p.slot), static_cast<int>(p.part), p.picture};
         if (now == last) continue;
         last = now;
-        auto [script, k, combine, b, j, role, slot, picture] = now;
-        std::printf("%s{0x%x,%d,%d,%d,%d,%d,%d,%d,%d},", n++ % 6 ? "" : "\n", static_cast<unsigned>(c), script, k, combine, b, j, role, slot, picture);
+        auto [script, k, combine, b, j, role, slot, part, picture] = now;
+        std::printf("%s{0x%x,%d,%d,%d,%d,%d,%d,%d,%d,%d},", n++ % 6 ? "" : "\n", static_cast<unsigned>(c), script, k, combine, b, j, role, slot, part, picture);
     }
     std::printf("\n};\n\nconstexpr char script_names[][5] = {");
     for (std::size_t i = 0; i < used.size(); i++) std::printf("%s\"%s\",", i % 20 ? "" : "\n", used[i].c_str());

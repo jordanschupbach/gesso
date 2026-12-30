@@ -10,7 +10,9 @@
 #pragma once
 #include "gesso.h"
 #include <functional>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace gesso {
 
@@ -30,10 +32,17 @@ enum class Key : int {
 };
 enum class Button { left, middle, right, back, forward };
 
+// What the pointer looks like: hand is for links, move for what can be dragged, and the others with
+// resize for edges, named after the directions in which they move.
+enum class Cursor { arrow, text, hand, crosshair, move, resize_x, resize_y, resize_down_right, resize_down_left, wait, forbidden, hidden };
+
 struct Event {
-    enum class Type { resize, key_down, key_repeat, key_up, text, pointer_move, button_down, button_up, scroll };
+    enum class Type { resize, key_down, key_repeat, key_up, text, pointer_move, button_down, button_up, scroll,
+                      pointer_leave, focus_in, focus_out, // the last two: whether it gets the keys
+                      composition,                        // see Window::set_text_input
+                      close };                            // see Window::set_close_events
     Type type;
-    Vec2 position = {};           // of the pointer, for the last four types, in pixels of the frame
+    Vec2 position = {};           // of the pointer, for pointer_move, buttons and scroll, in pixels of the frame
     Vec2 scroll = {};             // in steps of the wheel, positive towards the user and to the right
     Key key = {};                 // for key_down, key_up, and key_repeat, which comes while a key is held
     Button button = Button::left; // for button_down and button_up
@@ -44,7 +53,10 @@ struct Event {
     // For text: what was typed, in UTF-8, by the user's keyboard layout, dead keys and Compose
     // key. It comes after the event of the key, and again when that repeats. Enter, Tab and
     // Backspace are only keys, and shortcuts such as Ctrl+C type nothing.
+    // For composition: what an input method shows at the cursor, instead of what it showed before.
+    // It is not typed yet, and empty at the end.
     std::string text = {};
+    int cursor = -1; // for composition: the byte of the text where the cursor is, or -1 for none
 };
 
 class Window {
@@ -78,6 +90,28 @@ public:
     // events; once it is closed, only a clipboard manager may still have it.
     virtual void set_clipboard(const std::string &text) = 0;
 
+    // For programs that want to ask something first, such as whether to save: from then on, a user
+    // who closes the window only causes an event, and the window stays as it is. To close it,
+    // destroy it. The functions above still return false if the display server goes away.
+    virtual void set_close_events(bool) {}
+
+    virtual void set_title(const std::string &) {}
+    // Of the pointer while it is over the window. Wayland compositors without the protocol for
+    // cursor shapes show what they like.
+    virtual void set_cursor(Cursor) {}
+
+    // For input methods, with which people write Chinese or Japanese for example: where the text
+    // cursor is, in pixels of the frame, so that suggestions appear next to it. Without a value,
+    // the user is not typing text, and keys are only keys. Programs that never call this get
+    // finished text only. There is no support for input methods on X11 yet.
+    virtual void set_text_input(std::optional<Rect>) {}
+
+    // Makes next_event() return, also if there is no event, now or the next time that it is
+    // called. Of all functions here, only this one can be called from other threads.
+    virtual void wake() {}
+    // Whether the last frame has been shown, so that present() does not wait.
+    virtual bool ready() const { return true; }
+
     // How many pixels there are for each unit of a normal display: 2 on many
     // small displays with a high resolution. Always 1 with X11.
     virtual float scale() const = 0;
@@ -93,6 +127,10 @@ struct WindowOptions {
 // Throws std::runtime_error if there is neither; the functions of a window do so
 // if the display server reports an error.
 std::unique_ptr<Window> open_window(const WindowOptions &options = {});
+
+// For programs with several windows: waits until there may be something new for one of them, or the
+// time is over. Then next_event(0) of each one tells what, and ready() whether it can be drawn again.
+void wait_for_any(const std::vector<Window *> &windows, double seconds = 1e9);
 
 // The same as best_renderer() in gesso.h, but if there are several GPUs, it takes the one that
 // the window is shown with, if possible. Frames then need no copy through main memory.

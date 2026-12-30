@@ -9,11 +9,13 @@
 #include <harfbuzz/hb-ot.h>
 #include <iterator>
 #include <random>
+#include <sstream>
 #include <string>
 
 using namespace gesso::font;
 
 static int texts = 0, failures = 0, shown = 0;
+static std::vector<std::u32string> mistakes; // vowels written as two that are another one: see below
 
 struct Spot { int glyph, x, y; };
 
@@ -47,11 +49,12 @@ static void compare(hb_font_t *font, const Shaper &shaper, const CharacterMap &c
         if (!script && about.script != tag("Zyyy") && about.script != tag("Zinh")) script = about.script;
         // Some vowels look like others with a sign. HarfBuzz puts a circle there to show the mistake.
         char32_t last = letters.empty() ? 0 : letters.back().character;
-        if (last && letters.back().about.role == Role::vowel && about.role == Role::matra) return;
+        if (c < 0xd80 && last && letters.back().about.role == Role::vowel && about.role == Role::matra) return;
         if (c == 0xc55 || last == 0xa72 || last == 0xa73 || (last == 0xac5 && c == 0xabe)) return;
         letters.push_back({c, begin, about});
         all += c;
     }
+    for (const std::u32string &m : mistakes) if (all.find(m) != all.npos) return;
     if (!script) script = tag("Latn");
     bool left = runs_left(all);
     texts++;
@@ -100,7 +103,15 @@ static std::string utf8(char32_t c) {
 int main(int argc, char **argv) {
     std::vector<std::string> fonts, lines;
     for (int i = 1; i < argc; i++) {
-        if (std::strstr(argv[i], ".txt")) {
+        if (std::strstr(argv[i], "InvalidCluster")) {
+            std::ifstream file(argv[i]);
+            for (std::string line; std::getline(file, line);) {
+                std::istringstream in(line.substr(0, line.find(';')));
+                std::u32string sequence;
+                for (std::string c; in >> c && c[0] != '#';) sequence += static_cast<char32_t>(std::stoul(c, nullptr, 16));
+                if (sequence.size() > 1) mistakes.push_back(sequence);
+            }
+        } else if (std::strstr(argv[i], ".txt")) {
             std::ifstream file(argv[i]);
             for (std::string line; std::getline(file, line);) if (!line.empty()) lines.push_back(line);
         } else fonts.push_back(argv[i]);
@@ -142,6 +153,34 @@ int main(int argc, char **argv) {
         hb_set_destroy(all);
         for (const std::string &line : lines) compare(font, shaper, characters, name, line);
         // Random texts, of the characters of one script.
+        std::map<std::uint32_t, std::vector<char32_t>> scripts; // those further on, with rules of their own
+        for (char32_t c = 0xd80; c < 0x20000; c++)
+            if (std::uint32_t s = about(c).script; characters.glyph(c) && s != tag("Zyyy") && s != tag("Zinh") && s != tag("Hani") && s != tag("Hang")) scripts[s].push_back(c);
+        for (auto &[script, there] : scripts) {
+            if (there.size() < 10) continue;
+            std::vector<char32_t> marks, stackers;
+            for (char32_t c : there) {
+                Character a = about(c);
+                if (a.is_mark()) marks.push_back(c);
+                if (a.role == Role::virama || a.part == Part::H || a.part == Part::HVM || a.part == Part::IS || a.part == Part::Sk || a.part == Part::HN || a.part == Part::J) stackers.push_back(c);
+            }
+            auto one = [&](const std::vector<char32_t> &from) { return utf8(from[random() % from.size()]); };
+            // Fonts for Duployan shorthand try tens of thousands of rules for a text.
+            for (int i = 0; i < (script == tag("Dupl") ? 400 : varies ? 1500 : 5000); i++) {
+                std::string text;
+                for (std::size_t k = 0, n = 1 + random() % 9; k < n; k++) {
+                    unsigned kind = random() % 32;
+                    if (kind < 5 && !stackers.empty()) text += one(stackers);
+                    else if (kind < 14 && !marks.empty()) text += one(marks);
+                    else if (kind == 15) text += utf8(random() % 2 ? 0x200c : 0x200d);
+                    else if (kind == 16) text += ' ';
+                    else if (kind == 17) text += utf8(0x25cc);
+                    else if (kind == 18) text += utf8(random() % 2 ? 0xfe00 : script == tag("Mong") ? 0x180b : 0x34f);
+                    else text += one(there);
+                }
+                compare(font, shaper, characters, name, text);
+            }
+        }
         struct Range { char32_t first, last; };
         for (Range r : {Range{0x20, 0x7e}, Range{0xa0, 0x24f}, Range{0x370, 0x3ff}, Range{0x400, 0x4ff}, Range{0x5d0, 0x5ea}, Range{0x620, 0x6ff}, Range{0x620, 0x652}, Range{0x750, 0x77f},
                         Range{0x900, 0x97f}, Range{0x980, 0x9ff}, Range{0xa00, 0xa7f}, Range{0xa80, 0xaff}, Range{0xb00, 0xb7f}, Range{0xb80, 0xbff}, Range{0xc00, 0xc7f}, Range{0xc80, 0xcff}, Range{0xd00, 0xd7f}}) {

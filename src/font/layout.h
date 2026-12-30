@@ -31,6 +31,7 @@ struct Item {
     std::uint8_t ligature_id = 0, component = 0, components = 0;
     Role role = Role::other;
     Slot slot = Slot::end;
+    Part part = Part::O;
     // Where it goes, in the units of the font with y up.
     int advance = 0, x = 0, y = 0;
     int attached = 0; // to the glyph that is so far from here
@@ -100,6 +101,7 @@ struct Layout {
     Layout(Bytes gdef, Bytes gsub, Bytes gpos, int glyphs, const Place &place = {});
 
     LookupTable substitution, positioning;
+    bool has_positioning = false; // the table is there, though perhaps empty
     bool has_classes = false; // else only characters tell what a mark is
     std::uint16_t props(int glyph) const { return glyph >= 0 && glyph < static_cast<int>(props_.size()) ? props_[static_cast<std::size_t>(glyph)] : std::uint16_t{0}; }
     bool in_mark_set(int set, int glyph) const { return covered(mark_sets_.from(mark_sets_.u32(4 + 4 * static_cast<std::size_t>(set))), glyph) >= 0; }

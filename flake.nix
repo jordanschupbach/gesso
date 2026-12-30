@@ -40,6 +40,7 @@
         windowTools = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
           pkgs.xvfb
           pkgs.weston
+          pkgs.sway-unwrapped # which has input methods
           pkgs.xwayland # for `make test-shared`
           pkgs.xdotool
           pkgs.jwm # a window manager, which closes windows
@@ -59,7 +60,7 @@
         # reads. Examples and tests that need some font take GESSO_FONT, the same everywhere.
         fontTools = [ pkgs.pkg-config pkgs.freetype (pkgs.harfbuzz.override { withRaster = true; }) pkgs.libpng pkgs.libjpeg_turbo ];
         fonts = {
-          GESSO_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf;${pkgs.lohit-fonts.devanagari}/share/fonts/truetype/Lohit-Devanagari.ttf;${pkgs.noto-fonts-color-emoji}/share/fonts/noto/NotoColorEmoji.ttf";
+          GESSO_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf;${pkgs.lohit-fonts.devanagari}/share/fonts/truetype/Lohit-Devanagari.ttf;${pkgs.noto-fonts-color-emoji}/share/fonts/noto/NotoColorEmoji.ttf${pkgs.lib.concatMapStrings (name: ";${pkgs.noto-fonts}/share/fonts/noto/${name}.ttf") [ "NotoSansThai" "NotoSansKhmer" "NotoSansMyanmar" "NotoSansSinhala" "NotoSerifTibetan" ]}";
           # The variable one of an example.
           GESSO_VARIABLE_FONT = "${pkgs.inter}/share/fonts/truetype/InterVariable.ttf";
           # Emoji and others in color, in each way that fonts have for them; for `make test-color`.
@@ -72,6 +73,10 @@
           GESSO_TEST_VARIABLE = "${pkgs.runCommand "test-variable" { } "mkdir $out; tar -xf ${pkgs.harfbuzz.src} -C $out --strip-components=4 --wildcards '*/test/api/fonts/'{'AdobeVF*','Estedad*','Mada-VF*','Roboto-Variable*','SourceS*Variable*','TestAvar2Instance.ttf','TestCFF2VF*','TestGVAR*'}; cp ${pkgs.inter}/share/fonts/truetype/InterVariable*.ttf ${pkgs.recursive}/share/fonts/truetype/Recursive_VF*.ttf ${pkgs.source-serif}/share/fonts/variable/*.otf ${pkgs.noto-fonts-cjk-sans}/share/fonts/opentype/noto-cjk/*.ttc $out; cp ${pkgs.roboto-flex}/share/fonts/truetype/*.ttf $out/RobotoFlex.ttf"}";
           # For `make test-bidi` and `make characters`.
           GESSO_UNICODE = "${pkgs.unicode-character-database}/share/unicode";
+          # What the universal shaping engine adds to them, for `make characters`.
+          GESSO_UNIVERSAL = "${pkgs.runCommand "universal" { } "mkdir $out; tar -xf ${pkgs.harfbuzz.src} -C $out --strip-components=3 --wildcards '*/src/ms-use/*'"}";
+          # Fonts for the scripts of South and Southeast Asia, and Noto for nearly all others.
+          GESSO_TEST_SCRIPTS = "${pkgs.noto-fonts} ${pkgs.tlwg} ${pkgs.khmeros} ${pkgs.lklug-sinhala}";
         };
         # For `make test-keys` and `make symbols`: what gesso is compared with, and all layouts.
         keyTools = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.libxkbcommon ];

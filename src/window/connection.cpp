@@ -1,4 +1,5 @@
 #ifdef __linux__
+#include "window/base.h"
 #include "window/connection.h"
 #include <algorithm>
 #include <cerrno>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <poll.h>
 #include <stdexcept>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -19,12 +21,14 @@ namespace gesso::window {
     throw std::runtime_error(what + ": " + std::strerror(errno));
 }
 
+static int milliseconds(double seconds) { return static_cast<int>(std::ceil(std::min(seconds, 1e6) * 1000)); }
+
 Connection::Connection(const std::string &path) {
     sockaddr_un address = {};
     address.sun_family = AF_UNIX;
     if (path.size() >= sizeof address.sun_path) throw std::runtime_error("the path " + path + " is too long");
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1);
-    socket_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    socket_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (socket_ < 0) fail("cannot create a socket");
     if (connect(socket_, reinterpret_cast<const sockaddr *>(&address), sizeof address)) {
         int error = errno;
@@ -32,11 +36,18 @@ Connection::Connection(const std::string &path) {
         errno = error;
         fail("cannot connect to " + path);
     }
+    waker_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
 }
 
 Connection::~Connection() {
     for (int file : files_) close(file);
+    if (waker_ >= 0) close(waker_);
     close(socket_);
+}
+
+void Connection::wake() {
+    const std::uint64_t one = 1;
+    [[maybe_unused]] ssize_t n = write(waker_, &one, sizeof one); // fails only if it is awake already
 }
 
 int Connection::take_file() {
@@ -89,8 +100,10 @@ void Connection::flush() {
 void Connection::receive(double seconds) {
     in_.erase(in_.begin(), in_.begin() + static_cast<std::ptrdiff_t>(used_));
     used_ = 0;
-    pollfd wait = {socket_, POLLIN, 0};
-    if (closed_ || poll(&wait, 1, static_cast<int>(std::ceil(std::min(seconds, 1e6) * 1000))) <= 0) return;
+    pollfd wait[] = {{socket_, POLLIN, 0}, {waker_, POLLIN, 0}};
+    if (closed_ || poll(wait, 2, milliseconds(seconds)) <= 0) return;
+    if (std::uint64_t count; wait[1].revents && read(waker_, &count, sizeof count) > 0) woken_ = true;
+    if (!wait[0].revents) return;
 
     std::size_t before = in_.size();
     in_.resize(before + 65536);
@@ -112,6 +125,19 @@ void Connection::receive(double seconds) {
                 std::memcpy(&file, CMSG_DATA(h) + i * sizeof file, sizeof file);
                 files_.push_back(file);
             }
+}
+
+void wait_for_any(const std::vector<Base *> &windows, double seconds) {
+    std::vector<pollfd> files;
+    bool news = false;
+    for (Base *w : windows) {
+        bool was_ready = w->ready();
+        w->look(); // this also sends what is waiting
+        news = news || w->pending() || w->ready() != was_ready;
+        seconds = std::min(seconds, w->idle_for());
+        for (int file : w->files()) files.push_back({file, POLLIN, 0});
+    }
+    if (!news) poll(files.data(), files.size(), milliseconds(seconds));
 }
 
 SharedMemory::SharedMemory(std::size_t size) : size_(size) {

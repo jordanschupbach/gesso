@@ -13,9 +13,13 @@ namespace gesso::font {
 
 // How to lay out text of one script in one direction with a font.
 struct Plan {
-    enum class Way { plain, joining, syllables }; // the last two for scripts such as Arabic and Devanagari
+    // For scripts such as Arabic, Devanagari, or Tibetan and many others.
+    enum class Way { plain, joining, syllables, khmer, burmese, universal };
     // What to do between two groups of lookups.
-    enum class Then { nothing, find_syllables, reorder_first, reorder_last };
+    enum class Then {
+        nothing, find_syllables, reorder_first, reorder_last, reorder_khmer, find_burmese, reorder_burmese,
+        find_universal, forget_replaced, found_reph, found_before_base, reorder_universal
+    };
     struct Stage {
         std::vector<Step> steps;
         Then then = Then::nothing;
@@ -27,11 +31,13 @@ struct Plan {
     std::vector<Stage> substitutions;
     std::vector<Step> positions;
     bool kerning = false; // with the old table
+    bool letters_join = false; // in some that are universal
+    bool thai = false, old_thai = false; // or Lao; a font without rules for Thai
 
     // The bits of features that only some glyphs take.
     std::uint32_t mirrored = 0;
     std::uint32_t isolated = 0, final = 0, final2 = 0, final3 = 0, middle = 0, middle2 = 0, initial = 0;
-    std::uint32_t reph = 0, before_base = 0, below = 0, above = 0, half = 0, after = 0, word_start = 0;
+    std::uint32_t reph = 0, before_base = 0, below = 0, above = 0, half = 0, after = 0, word_start = 0, after_ro = 0;
 
     // For syllables.
     enum class Reph { after_main, before_below, after_below, before_after, after_last } reph_place = Reph::before_after;
@@ -43,9 +49,11 @@ struct Plan {
 
 // The order of the parts of syllables, in indic.cpp.
 void find_syllables(Items &items);
-void insert_circles(Items &items, int circle); // for marks on nothing
+void insert_circles(const Plan &plan, Items &items, int circle); // for marks on nothing
 void reorder_first(const Layout &layout, const Plan &plan, Items &items);
 void reorder_last(const Plan &plan, Items &items);
+
+Item make_item(char32_t c, std::uint32_t at, const Character &about);
 
 // A glyph in a line, in units of the font with y up. The advance leads to the next one.
 struct Placed {
@@ -84,7 +92,7 @@ private:
     std::unique_ptr<Plan> make_plan(std::uint32_t script, bool left) const;
     std::vector<Item> find_glyphs(std::vector<Item> items, const Plan &plan) const;
     bool take_apart(char32_t c, const Plan &plan, bool least, const Item &from, std::vector<Item> &out) const;
-    void add_character(Item item, const Plan &plan, bool least, std::vector<Item> &out) const;
+    void add_character(Item item, const Plan &plan, bool least, bool whole, std::vector<Item> &out) const;
     void add_kerning(std::vector<Item> &items, bool left) const;
 
     CharacterMap characters_;

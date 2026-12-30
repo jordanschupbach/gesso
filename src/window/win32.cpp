@@ -14,7 +14,9 @@
 #include "window/keymap.h"
 #include <windows.h>
 #include <windowsx.h>
+#include <imm.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -117,6 +119,41 @@ public:
         thread_.join();
     }
 
+    void set_title(const std::string &title) override { SetWindowTextW(window_, wide(title).c_str()); }
+    void set_cursor(Cursor cursor) override {
+        if (shape_.exchange(cursor) != cursor) PostMessageW(window_, change_cursor, 0, 0);
+    }
+    void set_text_input(std::optional<Rect> cursor) override {
+        {
+            std::lock_guard lock(mutex_);
+            text_cursor_ = cursor;
+        }
+        PostMessageW(window_, change_text_input, 0, 0);
+    }
+    void wake() override {
+        post([this] { woken_ = true; });
+    }
+
+    static void wait(const std::vector<Base *> &windows, double seconds) {
+        std::vector<Win32Window *> painted;
+        std::unique_lock bell(bell_mutex);
+        const auto before = rings;
+        bell.unlock();
+        for (Base *w : windows) {
+            auto &window = static_cast<Win32Window &>(*w);
+            std::lock_guard lock(window.mutex_);
+            if (!window.messages_.empty() || window.closed_) seconds = 0;
+            if (std::exchange(window.painted_, false)) painted.push_back(&window);
+        }
+        if (!painted.empty()) { // once for all of them
+            painted.front()->wait_for_screen();
+            for (Win32Window *w : painted) w->waiting_ = false;
+            return;
+        }
+        bell.lock();
+        if (seconds > 0) rang.wait_for(bell, std::chrono::duration<double>(std::min(seconds, 1e6)), [&] { return rings != before; });
+    }
+
 protected:
     void receive(double seconds) override {
         std::vector<std::function<void()>> messages;
@@ -203,6 +240,19 @@ protected:
     }
 
 private:
+    // For everything that waits for several windows.
+    static inline std::mutex bell_mutex;
+    static inline std::condition_variable rang;
+    static inline std::uint64_t rings = 0;
+    void ring() {
+        arrived_.notify_one();
+        {
+            std::lock_guard lock(bell_mutex);
+            rings++;
+        }
+        rang.notify_all();
+    }
+
     // Until the screen shows what was painted.
     void wait_for_screen() {
         static const auto flush = reinterpret_cast<HRESULT(WINAPI *)()>(gpu::find_function("dwmapi.dll", "DwmFlush"));
@@ -220,7 +270,7 @@ private:
             std::lock_guard lock(mutex_);
             messages_.push_back(std::move(message));
         }
-        arrived_.notify_one();
+        ring();
     }
 
     void run(const WindowOptions &options) {
@@ -293,7 +343,7 @@ private:
         }
         case destroy_surface: DestroyWindow(reinterpret_cast<HWND>(l)); return 0;
         case WM_DESTROY: PostQuitMessage(0); return 0;
-        case WM_CLOSE: post([this] { closed_ = true; }); return 0;
+        case WM_CLOSE: post([this] { close(); }); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint(window); return 0;
         case WM_SIZE:
@@ -316,15 +366,61 @@ private:
             key_message(window, message, w, l);
             break; // the system handles Alt+F4 and the like
         case WM_CHAR: typed(static_cast<wchar_t>(w)); return 0;
+        case change_text_input: change_input(window); return 0;
+        case WM_IME_SETCONTEXT:
+            if (types_text_) l &= ~static_cast<LPARAM>(ISC_SHOWUICOMPOSITIONWINDOW); // the program shows it
+            break;
+        case WM_IME_STARTCOMPOSITION:
+            if (!types_text_) break;
+            place_suggestions(window);
+            return 0;
+        case WM_IME_COMPOSITION:
+            if (!types_text_) break;
+            composed(window, l);
+            return 0;
+        case WM_IME_ENDCOMPOSITION:
+            if (types_text_) post([this] { composition("", -1); });
+            break;
         case WM_SYSCHAR:
             if (w != ' ') return 0; // for menus, except the one of the window; it would only beep
             break;
         case WM_SYSCOMMAND:
             if ((w & 0xfff0) == SC_KEYMENU && l != ' ') return 0; // Alt alone would wait for a menu
             break;
-        case WM_KILLFOCUS: post([this] { release_keys(); }); return 0;
+        case WM_SETFOCUS: post([this] { focus(true); }); return 0;
+        case WM_KILLFOCUS:
+            post([this] {
+                release_keys();
+                focus(false);
+            });
+            return 0;
+        case WM_SETCURSOR:
+            if (LOWORD(l) != HTCLIENT) break; // the edges have their own
+            show_cursor();
+            return TRUE;
+        case change_cursor:
+            if (over_window(window)) show_cursor();
+            return 0;
 
-        case WM_MOUSEMOVE: moved(l); return 0;
+        case WM_MOUSEMOVE:
+            if (!follows_) {
+                TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE, window, 0};
+                follows_ = TrackMouseEvent(&track);
+                // Wine does not do it if there is a surface, but only tells when asked.
+                TRACKMOUSEEVENT now = {sizeof now, TME_QUERY, nullptr, 0};
+                if (!TrackMouseEvent(&now) || now.hwndTrack != window) SetTimer(window, look_for_pointer, 100, nullptr);
+            }
+            moved(l);
+            return 0;
+        case WM_TIMER:
+            if (w != look_for_pointer) break;
+            if (GetCapture() == window || over_window(window)) return 0;
+            [[fallthrough]];
+        case WM_MOUSELEAVE:
+            KillTimer(window, look_for_pointer);
+            follows_ = false;
+            post([this] { pointer_left(); });
+            return 0;
         case WM_LBUTTONDOWN: return button_message(window, Button::left, true, w, l);
         case WM_LBUTTONUP: return button_message(window, Button::left, false, w, l);
         case WM_MBUTTONDOWN: return button_message(window, Button::middle, true, w, l);
@@ -341,7 +437,9 @@ private:
         return DefWindowProcW(window, message, w, l);
     }
 
-    static constexpr UINT create_surface = WM_APP + 1, destroy_surface = WM_APP + 2; // messages
+    static constexpr UINT create_surface = WM_APP + 1, destroy_surface = WM_APP + 2, change_cursor = WM_APP + 3, change_text_input = WM_APP + 4; // messages
+
+    static constexpr UINT_PTR look_for_pointer = 1; // a timer
 
     static LRESULT CALLBACK surface_procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
         auto *self = reinterpret_cast<Win32Window *>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -386,11 +484,12 @@ private:
             if (!std::exchange(new_, false)) return;
             painted_ = true;
         }
-        arrived_.notify_one();
+        ring();
     }
 
     void key_message(HWND window, UINT message, WPARAM w, LPARAM l) {
         bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        if (down && w == VK_PROCESSKEY && types_text_) return; // the input method has used it
         int code = key_code(w, l);
         if (w == VK_SHIFT && !down) {
             // If both were down, only one of the two messages comes.
@@ -414,6 +513,64 @@ private:
         });
     }
 
+    // The input method. Only programs that have asked for it see any difference.
+    struct Method {
+        template <class F> static F find(const char *name) { return reinterpret_cast<F>(gpu::find_function("imm32.dll", name)); }
+        decltype(&ImmGetContext) context = find<decltype(&ImmGetContext)>("ImmGetContext");
+        decltype(&ImmReleaseContext) release = find<decltype(&ImmReleaseContext)>("ImmReleaseContext");
+        decltype(&ImmGetCompositionStringW) string = find<decltype(&ImmGetCompositionStringW)>("ImmGetCompositionStringW");
+        decltype(&ImmAssociateContextEx) associate = find<decltype(&ImmAssociateContextEx)>("ImmAssociateContextEx");
+        decltype(&ImmSetCandidateWindow) candidates = find<decltype(&ImmSetCandidateWindow)>("ImmSetCandidateWindow");
+        decltype(&ImmSetCompositionWindow) place = find<decltype(&ImmSetCompositionWindow)>("ImmSetCompositionWindow");
+    };
+    static const Method &method() {
+        static const Method one;
+        return one;
+    }
+    std::optional<Rect> text_cursor() {
+        std::lock_guard lock(mutex_);
+        return text_cursor_;
+    }
+    void change_input(HWND window) {
+        const bool types = text_cursor().has_value();
+        if (types != types_text_ || !text_input_used_) {
+            method().associate(window, nullptr, types ? IACE_DEFAULT : 0); // without one, keys are only keys
+            if (!types) post([this] { composition("", -1); });
+        }
+        text_input_used_ = true;
+        types_text_ = types;
+        if (types) place_suggestions(window);
+    }
+    void place_suggestions(HWND window) {
+        const std::optional<Rect> cursor = text_cursor();
+        HIMC context = cursor ? method().context(window) : nullptr;
+        if (!context) return;
+        const POINT at = {static_cast<LONG>(cursor->corner.x), static_cast<LONG>(cursor->corner.y)};
+        const RECT around = {at.x, at.y, at.x + std::max(static_cast<LONG>(cursor->size.x), 1L), at.y + static_cast<LONG>(cursor->size.y)};
+        CANDIDATEFORM form = {0, CFS_EXCLUDE, at, around};
+        method().candidates(context, &form);
+        COMPOSITIONFORM place = {CFS_POINT, at, around}; // some input methods only look at this one
+        method().place(context, &place);
+        method().release(window, context);
+    }
+    void composed(HWND window, LPARAM what) {
+        HIMC context = method().context(window);
+        if (!context) return;
+        auto read = [&](DWORD which) {
+            std::wstring s(static_cast<std::size_t>(std::max(method().string(context, which, nullptr, 0), 0L)) / sizeof(wchar_t), L' ');
+            method().string(context, which, s.data(), static_cast<DWORD>(s.size() * sizeof(wchar_t)));
+            return s;
+        };
+        if (what & GCS_RESULTSTR)
+            post([this, s = narrow(read(GCS_RESULTSTR))] { composition("", -1), text(s); });
+        if (what & GCS_COMPSTR) {
+            const std::wstring all = read(GCS_COMPSTR);
+            const auto cursor = static_cast<std::size_t>(std::max(method().string(context, GCS_CURSORPOS, nullptr, 0), 0L)) & 0xffff;
+            post([this, s = narrow(all), at = static_cast<int>(narrow(std::wstring_view(all).substr(0, cursor)).size())] { composition(s, at); });
+        }
+        method().release(window, context);
+    }
+
     // Characters come in UTF-16, those above 0xffff in two parts.
     void typed(wchar_t part) {
         if (part >= 0xd800 && part < 0xdc00) return void(first_part_ = part);
@@ -435,7 +592,20 @@ private:
         else if (!(w & (MK_LBUTTON | MK_MBUTTON | MK_RBUTTON | MK_XBUTTON1 | MK_XBUTTON2))) ReleaseCapture();
         moved(l);
         post([=, this] { button(which, down); });
+        if (!down && !over_window(window)) post([this] { pointer_left(); });
         return 0;
+    }
+
+    static bool over_window(HWND window) {
+        POINT p;
+        RECT r;
+        return GetCursorPos(&p) && WindowFromPoint(p) == window && ScreenToClient(window, &p) && GetClientRect(window, &r) && PtInRect(&r, p);
+    }
+    void show_cursor() {
+        // By the order of Cursor.
+        static constexpr int names[] = {32512, 32513, 32649, 32515, 32646, 32644, 32645, 32642, 32643, 32514, 32648};
+        Cursor shape = shape_;
+        SetCursor(shape == Cursor::hidden ? nullptr : LoadCursorW(nullptr, MAKEINTRESOURCEW(names[static_cast<std::size_t>(shape)])));
     }
 
     static float steps(WPARAM w) { return static_cast<float>(GET_WHEEL_DELTA_WPARAM(w)) / WHEEL_DELTA; }
@@ -444,6 +614,9 @@ private:
     }
 
     wchar_t first_part_ = 0; // of a character
+    bool follows_ = false;   // whether the system will tell when the pointer leaves
+    bool types_text_ = false, text_input_used_ = false; // see set_text_input()
+    std::atomic<Cursor> shape_ = Cursor::arrow;
 
     std::thread thread_;
     std::vector<std::uint32_t> back_; // only for the program
@@ -457,6 +630,7 @@ private:
     std::vector<std::function<void()>> messages_;
     HWND window_ = nullptr;
     DWORD error_ = 0;
+    std::optional<Rect> text_cursor_;
     std::vector<std::uint32_t> front_; // what the window shows
     int front_width_ = 0, front_height_ = 0;
     bool new_ = false;     // whether that was not painted yet
@@ -464,6 +638,8 @@ private:
 };
 
 } // namespace
+
+void wait_for_any(const std::vector<Base *> &windows, double seconds) { Win32Window::wait(windows, seconds); }
 
 std::unique_ptr<Window> open_win32(const WindowOptions &options) { return std::make_unique<Win32Window>(options); }
 

@@ -125,6 +125,21 @@ template <class Visit> static void each_line(std::string_view text, Visit visit)
 // Can a line end between a and b, which are not spaces? It can after hyphens in words,
 // and around the characters of Chinese and Japanese, but their punctuation stays with
 // what it belongs to.
+// Thai, Lao, Khmer and Burmese have no spaces between words. Only a dictionary would tell where
+// these end, so text is broken there if nothing else helps, and not within what is certainly one
+// syllable: is there a new one between a and b, which c follows?
+static bool can_split(char32_t a, char32_t b, char32_t c) {
+    auto in = [](char32_t x, char32_t first, char32_t last) { return x >= first && x <= last; };
+    if (font::about(b).kind != font::Kind::letter) return false;
+    if (in(b, 0xe00, 0xeff)) {
+        auto thai = [](char32_t x) { return x & ~char32_t{0x80}; }; // Lao has the same order
+        char32_t before = thai(a), next = thai(b);
+        return !in(before, 0xe40, 0xe44) && !in(next, 0xe2f, 0xe33) && next != 0xe45 && next != 0xe46;
+    }
+    if (in(b, 0x1780, 0x17ff)) return a != 0x17d2;
+    return in(b, 0x1000, 0x109f) && a != 0x1039 && c != 0x1039 && c != 0x103a && c != 0x1037; // with these after it, it ends a syllable
+}
+
 static bool can_break(char32_t before, char32_t a, char32_t b) {
     auto among = [](char32_t c, std::u32string_view set) { return set.find(c) != set.npos; };
     auto digit = [](char32_t c) { return c >= '0' && c <= '9'; };
@@ -136,6 +151,7 @@ static bool can_break(char32_t before, char32_t a, char32_t b) {
     if (a == 0x200b) return true;                                           // and this to allow it
     if (a == '-' || a == 0x2010 || a == 0x2013) return in_word(before) && in_word(b) && !digit(b); // not in 2026-12-28
     if (a == 0x2014) return in_word(b);
+    if (a == 0xf0b) return !(b >= 0xf0d && b <= 0xf12); // the end of a syllable in Tibetan
     if (!wide(a) && !wide(b)) return false;
     if (among(a, U"([{\u2018\u201c\u3008\u300a\u300c\u300e\u3010\u3014\uff08\uff3b\uff5b")) return false;
     if ((b >= 0x300 && b < 0x370) || b == 0x3099 || b == 0x309a) return false; // accents
@@ -225,13 +241,18 @@ std::vector<std::string_view> Font::lines(std::string_view text, float size, flo
             if (std::abs(w - most) < static_cast<double>(data_->units)) w = width_of(lay_out(line.substr(from, to - from), left).glyphs);
             return w <= most;
         };
-        std::size_t start = 0, end = 0, place = 0, next = 0; // of the line, of its text so far, of the last place to break, and what follows it
+        struct Place { std::size_t end = 0, next = 0; }; // to break: after the text up to end, what follows begins at next
+        Place good, poor;
+        std::size_t start = 0, end = 0; // of the line, of its text so far
         bool space = false;
         char32_t previous = 0, last = 0;
         auto check = [&] { // at the end of a word
-            if (place <= start || fits(start, end)) return;
-            lines.push_back(line.substr(start, place - start));
-            start = next;
+            for (const Place &p : {good, poor}) {
+                if (p.end <= start) continue;
+                if (fits(start, end)) return;
+                lines.push_back(line.substr(start, p.end - start));
+                start = p.next;
+            }
         };
         for (std::size_t at = 0; at < line.size();) {
             std::size_t begin = at;
@@ -241,10 +262,14 @@ std::vector<std::string_view> Font::lines(std::string_view text, float size, flo
                 if (c == 0x200b || c == 0x2060 || c == 0xfeff) last = c;
                 continue;
             }
-            if (end > start && begins[begin] && (space || can_break(previous, last, c))) {
-                check();
-                place = end;
-                next = begin;
+            if (end > start && begins[begin]) {
+                std::size_t after = at;
+                bool can = space || can_break(previous, last, c);
+                if (can || (c >= 0xe00 && c < 0x1800 && can_split(last, c, at < line.size() ? font::next_character(line, after) : 0))) {
+                    check();
+                    poor = {end, begin};
+                    if (can) good = poor;
+                }
             }
             space = false;
             end = at;
@@ -268,12 +293,15 @@ std::vector<std::size_t> cursor_stops(std::string_view text) {
         char32_t c = font::next_character(text, at);
         font::Character about = font::about(c);
         bool consonant = about.role == font::Role::consonant || about.role == font::Role::ra, picture = (c >= 0x2190 && c < 0x2c00) || c >= 0x1f000;
+        // In most scripts with such signs, but Sinhala wants a joiner after its own.
+        if (c == 0x200d && font::about(before).part == font::Part::HVM) joined = true;
+        else if (joined && about.role == font::Role::other) consonant = about.part == font::Part::B;
         bool second = flag && c >= 0x1f1e6 && c <= 0x1f1ff;
         bool inside = (about.is_mark() && c != 0xe33 && c != 0xeb3) || c == 0x200d || c == 0x200c || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0020 && c <= 0xe007f) ||
                       (joined && consonant) || (before == 0x200d && picture) || second || (c == '\n' && before == '\r');
         if (!inside || !begin) stops.push_back(begin);
         flag = !second && c >= 0x1f1e6 && c <= 0x1f1ff;
-        if (about.role == font::Role::virama) joined = true;
+        if (about.role == font::Role::virama || (about.role == font::Role::other && (about.part == font::Part::H || about.part == font::Part::IS || about.part == font::Part::Sk))) joined = true;
         else if (c != 0x200d && about.role != font::Role::nukta) joined = false;
         before = c;
     }

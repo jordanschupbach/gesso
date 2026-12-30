@@ -98,6 +98,8 @@ if [ "$backend" = windows ]; then
     xdotool mousemove 630 470 # not on what is looked at below
 fi
 colors $width $height
+[ "$backend" = x11 ] && xdotool search --name "gesso test" windowfocus # which nobody else does there
+expect focus
 
 xdotool mousemove $((x0 + 50)) $((y0 + 60))
 expect "move 50 60"
@@ -128,6 +130,22 @@ fi
 [ "$(grep -c 'key_down 30' "$tmp/log")" = 1 ] || fail "a key that is held is pressed again"
 expect "key_repeat 30"
 [ "$(grep -c 'text a' "$tmp/log")" -gt 2 ] || fail "a key that is held is not typed again"
+
+if [ "$backend" != wayland ]; then # where the window covers everything
+    xdotool mousemove $((x0 + 600)) $((y0 + 440))
+    expect leave
+    : > "$tmp/log"
+    # Wine tells nothing if the pointer comes back to the same place.
+    [ "$backend" = windows ] && { xdotool mousemove $((x0 + 90)) $((y0 + 70)); sleep 0.1; }
+    xdotool mousemove $((x0 + 100)) $((y0 + 70)) # also if it comes back to the same place
+    expect "move 100 70"
+    xdotool mousedown 1 mousemove $((x0 + 600)) $((y0 + 440))
+    sleep 0.2
+    logged leave && fail "the pointer leaves while a button is down"
+    xdotool mouseup 1
+    expect leave
+    xdotool mousemove $((x0 + 100)) $((y0 + 70))
+fi
 
 # types KEYS... EXPECTED: keys by their numbers in X11, held together
 types() {
@@ -251,6 +269,30 @@ if [ "$backend" = x11 ]; then
     until_ok pastes "$tmp/other" || fail "it does not get the text once the program answers again"
     kill $silent; wait $silent 2> /dev/null
     until_ok pastes "$tmp/empty" || fail "it gets the text of a program that is gone"
+fi
+
+press 76
+expect cursors
+if [ "$backend" != wayland ]; then
+    titled() { xdotool search --name "gesso test later" > /dev/null; }
+    until_ok titled || fail "it has not changed its title"
+fi
+press 95
+expect woken
+xdotool key 96 # whose release goes to the second window
+if [ "$backend" = wayland ]; then expect "windows 1"; else expect "windows 2"; fi # there it hides the first one
+sleep 0.2
+[ "$backend" = x11 ] && xdotool search --name "gesso test" windowfocus
+
+if [ "$backend" = windows ]; then # for Wayland there is method.sh
+    press 69
+    expect "composition 日ほ 6" # Wine puts the cursor at the end
+    expect "composition  -1"
+    expect "text 日本"
+    press 70
+    press 69
+    expect "text 日本"
+    press 70
 fi
 
 # Several renderers in one window

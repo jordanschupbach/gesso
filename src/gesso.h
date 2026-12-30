@@ -211,7 +211,8 @@ public:
     Path outline(const Glyph &glyph, float size) const;
     float width(std::string_view text, float size) const; // of the longest line
     // Breaks text into lines that are at most this wide, except for words that are wider,
-    // and at each \n. The lines are parts of the text, without spaces at the end. In the
+    // and at each \n. Thai, Lao, Khmer and Burmese, which have no spaces between words, are broken
+    // between syllables if a line has no space. The lines are parts of the text, without spaces at the end. In the
     // width that text has, its lines stay as they are.
     std::vector<std::string_view> lines(std::string_view text, float size, float width) const;
     float ascent(float size) const; // from the line that text stands on up to the highest letters

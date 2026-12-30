@@ -166,6 +166,17 @@ TEST(lines_are_broken_without_spaces) {
     CHECK_EQ(broken(font, "\u304b\u304b\u3099\ufe00\u304b", 9), "\u304b|\u304b\u3099|\u304b|"); // an accent
 }
 
+TEST(lines_are_broken_between_syllables) {
+    Font font(truetype()); // these are 5 wide
+    CHECK_EQ(broken(font, "\u0e01\u0e32\u0e40\u0e01\u0e01", 10), "\u0e01\u0e32|\u0e40\u0e01|\u0e01|"); // vowels stay with their letters
+    CHECK_EQ(broken(font, "oo \u0e01\u0e01\u0e01", 20), "oo|\u0e01\u0e01\u0e01|"); // at spaces first
+    CHECK_EQ(broken(font, "oo \u0e01\u0e01\u0e01 oo", 12), "oo|\u0e01\u0e01|\u0e01|oo|");
+    CHECK_EQ(broken(font, "\u1000\u1004\u103a\u1000", 10), "\u1000\u1004\u103a|\u1000|");
+    CHECK_EQ(broken(font, "\u1000\u1039\u1000", 5), "\u1000\u1039\u1000|");
+    CHECK_EQ(broken(font, "\u1780\u17d2\u1780\u1780", 5), "\u1780\u17d2\u1780|\u1780|");
+    CHECK_EQ(broken(font, "\u0f40\u0f0b\u0f41\u0f0b\u0f0d", 10), "\u0f40\u0f0b|\u0f41\u0f0b\u0f0d|"); // Tibetan has a sign for it
+}
+
 // So that a program can make a place as wide as text is, and it fits.
 TEST(lines_fit_the_width_that_text_has) {
     Data kern; // like F. in some fonts, Ao ends before A does; and oA is closer
@@ -317,6 +328,19 @@ std::vector<std::uint8_t> hindi_font() {
     return font_for(U" \u0915\u093f\u0930\u094d\u0937\u0924\u25cc", features("dev2", {{"rphf", 4, ligatures(4, {{9, {5}}})}, {"akhn", 4, ligatures(2, {{10, {5, 6}}})}, {"half", 4, ligatures(7, {{11, {5}}})}}));
 }
 
+// ka, the sign for a letter below, ro, the vowels e and o, a circle.
+std::vector<std::uint8_t> khmer_font() { return font_for(U" \u1780\u17d2\u179a\u17c1\u17c4\u25cc", features("khmr", {{"pref", 4, ligatures(3, {{8, {4}}})}})); }
+
+// ka, the vowel e, a ra around the letter; nga with two signs becomes one above the next letter.
+std::vector<std::uint8_t> burmese_font() {
+    return font_for(U" \u1000\u1031\u103c\u1004\u103a\u1039\u25cc", features("mym2", {{"rphf", 4, ligatures(5, {{9, {6, 7}}})}}));
+}
+
+// ka, the vowels e, aa and o, a sign for no vowel, ra, a circle, a joiner.
+std::vector<std::uint8_t> sinhala_font() {
+    return font_for(U" \u0d9a\u0dd9\u0dcf\u0ddc\u0dca\u0dbb\u25cc\u200d", features("sinh", {{"rphf", 4, ligatures(7, {{10, {6, 9}}})}}));
+}
+
 // The glyphs of a line with their places.
 std::string placed(const Font &font, std::string_view text, Direction direction = Direction::automatic) {
     std::string s;
@@ -372,6 +396,32 @@ TEST(syllables_are_put_in_order) {
     CHECK_EQ(placed(font, "\u093f"), "3@0 8@100");
 }
 
+TEST(southeast_asian_syllables_are_put_in_order) {
+    // ka, a tone, a ring, aa; the vowel am is the last two, with the tone between them.
+    const char *kam = "\u0e01\u0e49\u0e33";
+    Font thai(font_for(U" \u0e01\u0e49\u0e4d\u0e32", features("thai", {{"ccmp", 1, replace({{1, 1}})}})));
+    CHECK_EQ(placed(thai, kam), "2@0 4@0 3@0 5@100");
+    // Old fonts have a tone further to the left, for letters like pa.
+    Font old(font_for(U" \u0e1b\u0e48\uf705\u0e01", {}));
+    CHECK_EQ(placed(old, "\u0e1b\u0e48\u0e01"), "2@0 4@0 5@100");
+
+    Font khmer(khmer_font());
+    CHECK_EQ(placed(khmer, "\u1780\u17d2\u179a"), "8@0 2@100");
+    CHECK_EQ(placed(khmer, "\u1780\u17c4"), "5@0 2@100 6@200"); // on both sides
+    CHECK_EQ(placed(khmer, "\u1780\u17d2\u179a\u17c1"), "5@0 8@100 2@200");
+    CHECK_EQ(placed(khmer, "\u17c1"), "5@0 7@100");
+
+    Font burmese(burmese_font());
+    CHECK_EQ(placed(burmese, "\u1000\u103c\u1031"), "3@0 4@100 2@200");
+    CHECK_EQ(placed(burmese, "\u1004\u103a\u1039\u1000"), "2@0 9@100");
+    CHECK_EQ(placed(burmese, "\u1031"), "3@0 8@100");
+
+    Font sinhala(sinhala_font());
+    CHECK_EQ(placed(sinhala, "\u0d9a\u0ddc"), "3@0 2@100 4@200");
+    CHECK_EQ(placed(sinhala, "\u0dbb\u0dca\u200d\u0d9a"), "2@0 10@100");
+    CHECK_EQ(placed(sinhala, "\u0dd9"), "3@0 8@100");
+}
+
 TEST(cursors_find_their_place) {
     auto stops = [](std::string_view text) {
         std::string s;
@@ -381,6 +431,10 @@ TEST(cursors_find_their_place) {
     CHECK_EQ(stops(""), "0 ");
     CHECK_EQ(stops("a\u0301b"), "0 3 4 ");
     CHECK_EQ(stops("\u0915\u094d\u0937\u093f\u0915"), "0 12 15 ");
+    CHECK_EQ(stops("\u1780\u17d2\u179a\u17c1\u1780"), "0 12 15 "); // a letter below another one
+    CHECK_EQ(stops("\u1004\u103a\u1039\u1000\u1000\u103a"), "0 12 18 ");
+    CHECK_EQ(stops("\ua98f\ua9c0\ua9b1"), "0 9 ");
+    CHECK_EQ(stops("\u0d9a\u0dca\u200d\u0dbb\u0d9a\u0dca\u0dbb"), "0 12 18 21 "); // these only with a joiner
     CHECK_EQ(stops("\U0001f468\u200d\U0001f469a\U0001f1e9\U0001f1ea\U0001f1eb"), "0 11 12 20 24 "); // a family, flags
 
     Font latin(latin_font()), arabic(arabic_font()), hindi(hindi_font());
@@ -650,11 +704,11 @@ TEST(what_is_no_font_is_refused) {
 TEST(damaged_fonts_do_no_harm) {
     std::mt19937 random(1);
     std::size_t sum = 0;
-    for (const std::vector<std::uint8_t> &good : {truetype(true), truetype(), opentype(), latin_font(), arabic_font(), hindi_font(), layered(), painted(), with_sbix(), with_bitmaps(), variable(false), variable(true)}) {
+    for (const std::vector<std::uint8_t> &good : {truetype(true), truetype(), opentype(), latin_font(), arabic_font(), hindi_font(), khmer_font(), burmese_font(), sinhala_font(), layered(), painted(), with_sbix(), with_bitmaps(), variable(false), variable(true)}) {
         auto use = [&](const std::vector<std::uint8_t> &file) {
             try {
                 Font font = Font(file).vary({{"wght", 777}});
-                for (const char *text : {"ffi ia", "\u0628\u064e\u0644\u0627 \u0628", "\u0930\u094d\u0915\u094d\u0937\u093f"}) sum += font.glyphs(text, {0, 0}, 10).size() + font.byte_at(text, 3, 10);
+                for (const char *text : {"ffi ia", "\u0628\u064e\u0644\u0627 \u0628", "\u0930\u094d\u0915\u094d\u0937\u093f", "\u1780\u17d2\u179a\u17c4\u17c1", "\u1004\u103a\u1039\u1000\u103c\u1031", "\u0dbb\u0dca\u200d\u0d9a\u0ddc"}) sum += font.glyphs(text, {0, 0}, 10).size() + font.byte_at(text, 3, 10);
                 Scene scene;
                 scene.text(font, "Ao\U0001f600", {0, 0}, 10, rgb(0));
                 sum += scene.draws.size();

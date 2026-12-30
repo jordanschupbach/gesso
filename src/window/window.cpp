@@ -1,5 +1,6 @@
 #include "pixels.h"
 #include "window/base.h"
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -20,7 +21,7 @@ bool Base::next_event(double seconds) {
     using Clock = std::chrono::steady_clock;
     Clock::time_point start = Clock::now();
     receive(0);
-    while (!closed_ && (!ready_ || (incoming_.empty() && !size_changed()))) {
+    while (!closed_ && (!ready_ || !pending())) {
         double left = seconds - std::chrono::duration<double>(Clock::now() - start).count();
         if (ready_ && !(left > 0)) break;
         receive(ready_ ? left : forever);
@@ -38,6 +39,7 @@ bool Base::deliver() {
     }
     events_.insert(events_.end(), incoming_.begin(), incoming_.end());
     incoming_.clear();
+    woken_ = false;
     return !closed_;
 }
 
@@ -142,8 +144,28 @@ void Base::release_keys() {
     for (std::size_t i = 0; i < held_.size(); i++) key(static_cast<int>(i), false);
 }
 
+void Base::composition(std::string text, int cursor) {
+    if (text.empty() && !composes_) return;
+    composes_ = !text.empty();
+    cursor = std::clamp(cursor, -1, static_cast<int>(text.size()));
+    incoming_.push_back({.type = Event::Type::composition, .text = std::move(text), .cursor = cursor});
+}
+void Base::focus(bool now) {
+    if (now == focused_) return;
+    focused_ = now;
+    incoming_.push_back({.type = now ? Event::Type::focus_in : Event::Type::focus_out});
+}
+
+void Base::pointer_left() {
+    leaves_ = inside_ && buttons_;
+    if (!inside_ || buttons_) return;
+    inside_ = false;
+    incoming_.push_back({.type = Event::Type::pointer_leave});
+}
+
 void Base::pointer_moved(Vec2 position) {
-    if (position == position_) return;
+    if (position == position_ && inside_) return;
+    inside_ = true;
     position_ = position;
     incoming_.push_back({.type = Event::Type::pointer_move, .position = position});
 }
@@ -151,11 +173,18 @@ void Base::pointer_moved(Vec2 position) {
 void Base::button(Button button, bool down) {
     incoming_.push_back({.type = down ? Event::Type::button_down : Event::Type::button_up,
                          .position = position_, .button = button});
+    buttons_ = std::max(buttons_ + (down ? 1 : -1), 0);
+    if (leaves_ && !buttons_) pointer_left();
 }
 
 void Base::scroll(Vec2 steps) {
     if (steps == Vec2{}) return;
     incoming_.push_back({.type = Event::Type::scroll, .position = position_, .scroll = steps});
+}
+
+void Base::close() {
+    if (asks_to_close_) incoming_.push_back({.type = Event::Type::close});
+    else closed_ = true;
 }
 
 } // namespace window
@@ -189,4 +218,16 @@ std::unique_ptr<Window> open_window(const WindowOptions &options) {
 #endif
 }
 
+
+void wait_for_any(const std::vector<Window *> &windows, double seconds) {
+    std::vector<window::Base *> all;
+    for (Window *w : windows)
+        if (auto *base = dynamic_cast<window::Base *>(w)) all.push_back(base);
+        else return; // it exists only in memory, and never lets anybody wait
+#if defined _WIN32 || defined __linux__
+    if (!all.empty()) window::wait_for_any(all, seconds);
+#else
+    (void)seconds;
+#endif
+}
 } // namespace gesso

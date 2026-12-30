@@ -1,5 +1,6 @@
 #include "shape.h"
 #include "bidi.h"
+#include "syllables.h"
 #include <algorithm>
 #include <string>
 
@@ -70,7 +71,7 @@ const IndicScript *indic(std::uint32_t script) {
 
 // The names that fonts have for a script.
 std::vector<std::uint32_t> script_tags(std::uint32_t script) {
-    if (const IndicScript *s = indic(script)) return {tag(s->new_tag), tag(s->old_tag)};
+    if (const IndicScript *s = indic(script)) return {(tag(s->new_tag) & ~0xffu) | '3', tag(s->new_tag), tag(s->old_tag)};
     if (script == tag("Hira")) return {tag("kana")};
     if (script == tag("Laoo")) return {tag("lao ")};
     if (script == tag("Yiii")) return {tag("yi  ")};
@@ -85,9 +86,19 @@ bool joins(std::uint32_t script) {
     return false;
 }
 
+// Those with the rules of the "universal shaping engine".
+bool is_universal(std::uint32_t script) {
+    constexpr std::string_view all =
+        "Tibt Mong Sinh Buhd Hano Tglg Tagb Limb Tale Bugi Khar Sylo Tfng Bali Nkoo Phag Cham Kali Lepc Rjng Saur Sund Egyp Java Kthi Mtei Lana Tavt Batk Brah Mand Cakm Plrd Shrd Takr "
+        "Dupl Gran Khoj Sind Mahj Mani Modi Hmng Phlp Sidd Tirh Ahom Mult Adlm Bhks Marc Newa Gonm Soyo Zanb Dogr Gong Rohg Maka Medf Sogo Sogd Elym Nand Hmnp Wcho Chrs Diak Kits Yezi "
+        "Cpmn Ougr Tnsa Toto Vith Kawi Nagm Gara Gukh Krai Onao Sunu Todr Tutg Berf Sidt Tayo Tols ";
+    const char name[] = {static_cast<char>(script >> 24), static_cast<char>(script >> 16 & 127), static_cast<char>(script >> 8 & 127), static_cast<char>(script & 127), ' '};
+    return all.find(std::string_view(name, 5)) != all.npos;
+}
+
 bool script_runs_left(std::uint32_t script) {
     for (const char *s : {"Arab", "Hebr", "Syrc", "Thaa", "Nkoo", "Samr", "Mand", "Adlm", "Rohg", "Yezi", "Cprt", "Khar", "Phnx", "Lydi", "Avst", "Armi", "Phli", "Prti", "Sarb", "Orkh",
-                          "Hatr", "Hung", "Narb", "Nbat", "Palm", "Phlp", "Mani", "Merc", "Mero", "Elym", "Sogo", "Sogd", "Chrs", "Ougr", "Gara", "Sidt"}) if (tag(s) == script) return true;
+                          "Hatr", "Hung", "Narb", "Nbat", "Palm", "Phlp", "Mani", "Merc", "Mero", "Elym", "Mend", "Sogo", "Sogd", "Chrs", "Ougr", "Gara", "Sidt"}) if (tag(s) == script) return true;
     return false;
 }
 
@@ -102,7 +113,10 @@ std::unique_ptr<Plan> Shaper::make_plan(std::uint32_t script, bool left) const {
     std::uint32_t sub = layout_.substitution.choose_script(tags), pos = layout_.positioning.choose_script(tags);
     bool general = sub == tag("DFLT") || sub == tag("dflt") || sub == tag("latn") || !sub;
     const IndicScript *syllables = indic(script);
-    if (syllables && (!general || !sub)) p.way = Plan::Way::syllables;
+    if (syllables && (!general || !sub)) p.way = (sub & 0xff) == '3' ? Plan::Way::universal : Plan::Way::syllables;
+    else if (script == tag("Khmr")) p.way = Plan::Way::khmer;
+    else if (script == tag("Mymr")) p.way = (!general || !sub) && sub != tag("mymr") ? Plan::Way::burmese : Plan::Way::plain;
+    else if (is_universal(script)) p.way = !general || !sub ? Plan::Way::universal : Plan::Way::plain;
     else if (joins(script) && (!general || script == tag("Arab"))) p.way = Plan::Way::joining;
 
     Features f;
@@ -142,12 +156,41 @@ std::unique_ptr<Plan> Shaper::make_plan(std::uint32_t script, bool left) const {
         }
         f.add("init", part);
         for (const char *t : {"pres", "abvs", "blws", "psts", "haln"}) f.add(t, all);
+    } else if (p.way == Plan::Way::khmer) {
+        const Feature early = {0, true, true, true, true}, part = {0, false, false, false, true};
+        f.next_stage(Plan::Then::reorder_khmer);
+        for (const char *t : {"locl", "ccmp"}) f.add(t, early);
+        for (const char *t : {"pref", "blwf", "abvf", "pstf", "cfar"}) f.add(t, part);
+        f.next_stage();
+        for (const char *t : {"pres", "abvs", "blws", "psts"}) f.add(t, {0, true, false, false});
+    } else if (p.way == Plan::Way::burmese) {
+        const Feature early = {0, true, true, true, true}, all = {0, true, true, false, true};
+        f.next_stage(Plan::Then::find_burmese);
+        for (const char *t : {"locl", "ccmp"}) f.add(t, early);
+        f.next_stage(Plan::Then::reorder_burmese);
+        for (const char *t : {"rphf", "pref", "blwf", "pstf"}) { f.add(t, all); f.next_stage(); }
+        for (const char *t : {"pres", "abvs", "blws", "psts"}) f.add(t, {0, true, true, false});
+    } else if (p.way == Plan::Way::universal) {
+        const Feature early = {0, true, true, true, true}, all = {0, true, true, false, true};
+        f.next_stage(Plan::Then::find_universal);
+        for (const char *t : {"locl", "ccmp", "nukt"}) f.add(t, early);
+        f.add("akhn", all);
+        f.next_stage(Plan::Then::forget_replaced); // the next two stages ask what they did
+        f.add("rphf", {0, false, true, false, true});
+        f.next_stage(Plan::Then::found_reph);
+        f.add("pref", all);
+        f.next_stage(Plan::Then::found_before_base);
+        for (const char *t : {"rkrf", "abvf", "blwf", "half", "pstf", "vatu", "cjct"}) f.add(t, all);
+        f.next_stage(Plan::Then::reorder_universal);
+        for (const char *t : {"isol", "init", "medi", "fina"}) f.add(t, some);
+        f.next_stage();
+        for (const char *t : {"abvs", "blws", "haln", "pres", "psts"}) f.add(t, {0, true, true, false});
     }
     const Feature marks = {0, true, false, false};
     for (const char *t : {"abvm", "blwm", "ccmp", "locl"}) f.add(t);
     for (const char *t : {"mark", "mkmk"}) f.add(t, marks);
     for (const char *t : {"rlig", "calt", "clig", "curs", "dist", "kern"}) f.add(t);
-    if (p.way != Plan::Way::syllables) f.add("liga");
+    if (p.way != Plan::Way::syllables && p.way != Plan::Way::khmer) f.add("liga");
     f.add("rclt");
     f.next_stage();
 
@@ -176,7 +219,9 @@ std::unique_ptr<Plan> Shaper::make_plan(std::uint32_t script, bool left) const {
     }
     for (Plan::Stage &s : p.substitutions) s.steps = steps_of(std::move(s.steps));
     p.positions = steps_of(std::move(p.positions));
-    p.kerning = !has_kern && p.way != Plan::Way::syllables;
+    p.thai = script == tag("Thai") || script == tag("Laoo");
+    p.old_thai = script == tag("Thai") && sub != tag("thai");
+    p.kerning = !has_kern && !p.thai && (p.way == Plan::Way::plain || p.way == Plan::Way::joining);
 
     auto bit = [&](const char *name) {
         for (const Feature &feature : f.all) if (feature.tag == tag(name)) return feature.bit;
@@ -184,9 +229,10 @@ std::unique_ptr<Plan> Shaper::make_plan(std::uint32_t script, bool left) const {
     };
     p.mirrored = bit("rtlm");
     p.isolated = bit("isol"), p.final = bit("fina"), p.final2 = bit("fin2"), p.final3 = bit("fin3"), p.middle = bit("medi"), p.middle2 = bit("med2"), p.initial = bit("init");
+    p.reph = bit("rphf"), p.before_base = bit("pref"), p.below = bit("blwf"), p.above = bit("abvf"), p.half = bit("half"), p.after = bit("pstf"), p.after_ro = bit("cfar");
+    p.letters_join = p.way == Plan::Way::universal && joins(script);
     if (p.way == Plan::Way::syllables) {
         p.word_start = p.initial;
-        p.reph = bit("rphf"), p.before_base = bit("pref"), p.below = bit("blwf"), p.above = bit("abvf"), p.half = bit("half"), p.after = bit("pstf");
         p.reph_place = syllables->reph;
         p.old_rules = sub != tag(syllables->new_tag);
         p.alone = !p.old_rules && script != tag("Mlym");
@@ -209,7 +255,7 @@ const Plan &Shaper::plan(std::uint32_t script, bool left) const {
 
 // ---- from characters to glyphs ----
 
-static Item make_item(char32_t c, std::uint32_t at, const Character &about) {
+Item make_item(char32_t c, std::uint32_t at, const Character &about) {
     Item item;
     item.character = c;
     item.cluster = at;
@@ -217,6 +263,7 @@ static Item make_item(char32_t c, std::uint32_t at, const Character &about) {
     item.combining = about.is_mark() ? about.combining : 0;
     item.role = about.role;
     item.slot = about.slot;
+    item.part = about.part;
     item.features = everywhere_bit;
     if (is_ignorable(c)) {
         item.invisible = Item::ignorable;
@@ -235,7 +282,9 @@ static bool may_split(char32_t c, const Plan &plan) {
 // Adds a character as its parts, if the font has these. With least, no further than needed.
 bool Shaper::take_apart(char32_t c, const Plan &plan, bool least, const Item &from, std::vector<Item> &out) const {
     char32_t a, b;
-    if (!may_split(c, plan) || !split(c, a, b)) return false;
+    // Some vowels of Khmer are written around the letter. Their left part is a vowel by itself.
+    if (plan.way == Plan::Way::khmer && ((c >= 0x17be && c <= 0x17c0) || c == 0x17c4 || c == 0x17c5)) a = 0x17c1, b = c;
+    else if (!may_split(c, plan) || !split(c, a, b)) return false;
     int second = b ? characters_.glyph(b) : 0, first = characters_.glyph(a);
     if (b && !second) return false;
     auto add = [&](char32_t part, int glyph) {
@@ -251,11 +300,11 @@ bool Shaper::take_apart(char32_t c, const Plan &plan, bool least, const Item &fr
     return true;
 }
 
-void Shaper::add_character(Item item, const Plan &plan, bool least, std::vector<Item> &out) const {
+void Shaper::add_character(Item item, const Plan &plan, bool least, bool whole, std::vector<Item> &out) const {
     char32_t c = item.character;
     if (c == '\t') c = ' ';
     item.glyph = characters_.glyph(c);
-    if (item.glyph && least) { out.push_back(item); return; }
+    if (item.glyph && (least || whole)) { out.push_back(item); return; }
     if (take_apart(c, plan, least, item, out)) return;
     if (!item.glyph) {
         if (item.kind == Kind::space) item.glyph = characters_.glyph(' ');
@@ -295,13 +344,19 @@ static void sort_marks(std::vector<Item> &items, std::size_t from, std::size_t t
 // Accented letters can be one character or several, and one glyph or several. This takes what
 // the font has, and brings marks into their usual order.
 std::vector<Item> Shaper::find_glyphs(std::vector<Item> items, const Plan &plan) const {
-    bool indic = plan.way == Plan::Way::syllables, any_marks = false;
+    bool parts = plan.way != Plan::Way::plain && plan.way != Plan::Way::joining, any_marks = false, whole = false; // marks can go to different places
     std::vector<Item> out;
     out.reserve(items.size());
     for (std::size_t i = 0; i < items.size(); i++) {
-        bool in_group = items[i].kind >= Kind::spacing_mark || (i + 1 < items.size() && items[i + 1].kind >= Kind::spacing_mark);
+        auto is_mark = [&](std::size_t k) { return k < items.size() && items[k].kind >= Kind::spacing_mark; };
+        bool in_group = (i && is_mark(i)) || is_mark(i + 1);
         any_marks |= in_group;
-        add_character(items[i], plan, !indic && !in_group, out);
+        if (!in_group) whole = false;
+        else if (!i || !is_mark(i)) {
+            whole = false; // letters whose variant is chosen are not taken apart
+            for (std::size_t k = i; k == i || is_mark(k); k++) whole |= (items[k].character >= 0xfe00 && items[k].character <= 0xfe0f) || (items[k].character >= 0xe0100 && items[k].character <= 0xe01ef);
+        }
+        add_character(items[i], plan, !parts && !in_group, whole, out);
     }
     if (!any_marks) return out;
     for (std::size_t i = 0; i < out.size(); i++) {
@@ -320,8 +375,8 @@ std::vector<Item> Shaper::find_glyphs(std::vector<Item> items, const Plan &plan)
         const Item &mark = out[i];
         if (i && mark.kind >= Kind::spacing_mark && (letter + 1 == items.size() || items.back().combining < mark.combining)) {
             Item &before = items[letter];
-            bool can = !indic || before.kind < Kind::spacing_mark;
-            char32_t c = !can ? 0 : indic && before.character == 0x9af && mark.character == 0x9bc ? 0x9df : joined(before.character, mark.character);
+            bool can = !parts || plan.way == Plan::Way::burmese || before.kind < Kind::spacing_mark;
+            char32_t c = !can ? 0 : plan.way == Plan::Way::syllables && before.character == 0x9af && mark.character == 0x9bc ? 0x9df : joined(before.character, mark.character);
             if (int glyph = c ? characters_.glyph(c) : 0) {
                 Item whole = make_item(c, before.cluster, about(c));
                 whole.features = before.features;
@@ -367,7 +422,11 @@ static void find_forms(std::vector<Item> &items, const Plan &plan) {
         state = rule.next;
         before = i;
     }
-    for (std::size_t i = 0; i < items.size(); i++) items[i].features |= features[forms[i]];
+    for (std::size_t i = 0; i < items.size(); i++) {
+        char32_t c = items[i].character;
+        if (i && ((c >= 0x180b && c <= 0x180d) || c == 0x180f)) forms[i] = forms[i - 1]; // these choose a variant of a Mongolian letter
+        items[i].features |= features[forms[i]];
+    }
 }
 
 // ---- a run ----
@@ -391,7 +450,7 @@ void Shaper::add_kerning(std::vector<Item> &items, bool left) const {
 static bool continues(const Shaper::Letter *letters, std::size_t i) {
     char32_t c = letters[i].character, before = letters[i - 1].character;
     if (letters[i].about.is_mark() || c == 0x200d || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0020 && c <= 0xe007f) || (c >= 0xff9e && c <= 0xff9f)) return true;
-    if (before == 0x200d) return (c >= 0x2190 && c < 0x2c00) || (c >= 0x1f000 && c < 0x20000); // of pictures
+    if (before == 0x200d) return (c >= 0x2190 && c != 0x25cc && c < 0x2c00) || (c >= 0x1f000 && c < 0x20000); // of pictures
     auto flag = [&](std::size_t k) { return letters[k].character >= 0x1f1e6 && letters[k].character <= 0x1f1ff; };
     std::size_t flags = 0;
     if (flag(i)) for (std::size_t k = i; k-- && flag(k) && flags < 1000;) flags++;
@@ -434,8 +493,9 @@ void Shaper::shape(const Letter *letters, std::size_t count, std::uint32_t scrip
     }
 
     Items items;
+    if (p.thai) prepare_thai(p, characters_, characters);
     items.close() = find_glyphs(std::move(characters), p);
-    if (p.way == Plan::Way::joining) find_forms(items.close(), p);
+    if (p.way == Plan::Way::joining || p.letters_join) find_forms(items.close(), p);
     for (Item &item : items.close())
         if (layout_.has_classes) item.props = layout_.props(item.glyph);
         else item.props = item.kind == Kind::nonspacing_mark && !(item.invisible & Item::ignorable) ? Item::mark : Item::base;
@@ -444,6 +504,7 @@ void Shaper::shape(const Letter *letters, std::size_t count, std::uint32_t scrip
     GlyphSet present;
     auto update_present = [&] { for (const Item &item : items.close()) present.add(item.glyph, item.glyph); };
     update_present();
+    const int circle = p.way >= Plan::Way::syllables ? characters_.glyph(0x25cc) : 0;
     for (const Plan::Stage &stage : p.substitutions) {
         for (const Step &step : stage.steps) {
             if (!layout_.substitution.lookups[static_cast<std::size_t>(step.lookup)].glyphs.meets(present)) continue;
@@ -454,14 +515,20 @@ void Shaper::shape(const Letter *letters, std::size_t count, std::uint32_t scrip
         case Plan::Then::nothing: break;
         case Plan::Then::find_syllables: find_syllables(items); break;
         case Plan::Then::reorder_first:
-            if (int circle = characters_.glyph(0x25cc)) {
-                insert_circles(items, circle);
-                update_present();
-            }
+            if (circle) insert_circles(p, items, circle);
             reorder_first(layout_, p, items);
             break;
         case Plan::Then::reorder_last: reorder_last(p, items); break;
+        case Plan::Then::reorder_khmer: reorder_khmer(p, items, circle); break;
+        case Plan::Then::find_burmese: find_burmese(items); break;
+        case Plan::Then::reorder_burmese: reorder_burmese(p, items, circle); break;
+        case Plan::Then::find_universal: find_universal(p, items); break;
+        case Plan::Then::forget_replaced: forget_replaced(items); break;
+        case Plan::Then::found_reph: found_reph(p, items); break;
+        case Plan::Then::found_before_base: found_before_base(items); break;
+        case Plan::Then::reorder_universal: reorder_universal(p, items, circle); break;
         }
+        if (stage.then != Plan::Then::nothing && circle) present.add(circle, circle);
     }
 
     std::vector<Item> &all = items.close();
@@ -475,17 +542,21 @@ void Shaper::shape(const Letter *letters, std::size_t count, std::uint32_t scrip
             else item.advance = metrics_.advance(characters_.glyph(c == 0x2007 ? '0' : '.'));
         }
     }
+    // Marks have no width, or lose it: in some scripts before they get their places, in some after.
+    auto take_width = [&] {
+        for (Item &item : items.close()) {
+            if (!item.is(Item::mark)) continue;
+            if (!layout_.has_positioning && !left) item.x -= item.advance; // back over the letter
+            item.advance = 0;
+        }
+    };
+    if (p.way == Plan::Way::burmese || p.way == Plan::Way::universal) take_width();
     for (const Step &step : p.positions)
         if (layout_.positioning.lookups[static_cast<std::size_t>(step.lookup)].glyphs.meets(present)) applier.position(step);
     std::vector<Item> &placed = items.close();
     if (p.kerning) add_kerning(placed, left);
-    for (Item &item : placed) {
-        if (p.way != Plan::Way::syllables && item.is(Item::mark)) {
-            if (!layout_.positioning && !left) item.x -= item.advance; // back over the letter
-            item.advance = 0;
-        }
-        if (item.invisible & Item::ignorable && !item.is(Item::replaced)) item.advance = item.x = 0;
-    }
+    if (p.way == Plan::Way::plain || p.way == Plan::Way::joining) take_width();
+    for (Item &item : placed) if (item.invisible & Item::ignorable && !item.is(Item::replaced)) item.advance = item.x = 0;
     applier.finish_positions();
     for (std::size_t i = 0; i < placed.size(); i++) {
         const Item &item = placed[left ? placed.size() - 1 - i : i];
@@ -543,6 +614,6 @@ Line::Line(std::string_view text, bool to_the_left) {
 
 bool Line::continues(std::size_t letter) const { return letter && font::continues(letters.data(), letter); }
 
-bool joins_words(std::uint32_t script) { return joins(script) || indic(script); }
+bool joins_words(std::uint32_t script) { return joins(script) || indic(script) || is_universal(script) || script == tag("Khmr") || script == tag("Mymr"); }
 
 } // namespace gesso::font

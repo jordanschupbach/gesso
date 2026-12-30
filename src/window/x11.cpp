@@ -105,6 +105,27 @@ std::string cookie(const std::string &display) {
 
 class X11 : public Base {
 public:
+    void set_title(const std::string &title) override {
+        constexpr Id string_type = 31, wm_name = 39;
+        property(window_, wm_name, string_type, title);
+        property(window_, net_name_, utf8_, title);
+        connection_.flush();
+    }
+
+    // The arrow is that of the server, which has the theme of the user. The others are in a font that
+    // every server has.
+    void set_cursor(Cursor cursor) override {
+        if (cursor == cursor_now_) return;
+        cursor_now_ = cursor;
+        const auto i = static_cast<std::size_t>(cursor);
+        if (cursor != Cursor::arrow && !cursors_[i]) cursors_[i] = make_cursor(cursor);
+        send(Request(2).u32(window_).u32(1 << 14).u32(cursors_[i])); // ChangeWindowAttributes
+        connection_.flush();
+    }
+
+    void wake() override { connection_.wake(); }
+    std::vector<int> files() const override { return {connection_.socket(), connection_.waker()}; }
+
     X11(const WindowOptions &options, const std::string &display) : connection_("/tmp/.X11-unix/X" + display) {
         width_ = options.width, height_ = options.height;
         set_up(cookie(display));
@@ -120,25 +141,25 @@ public:
         send(Request(78, 0).u32(colormap).u32(root_).u32(visual_));  // CreateColormap
         window_ = new_id();
         constexpr std::uint32_t border = 1 << 3, gravity = 1 << 4, events = 1 << 11, colors = 1 << 13;
-        constexpr std::uint32_t keys = 1 | 2, buttons = 4 | 8, motion = 1 << 6, exposure = 1 << 15,
+        constexpr std::uint32_t keys = 1 | 2, buttons = 4 | 8, motion = 1 << 6, crossing = 1 << 4 | 1 << 5, exposure = 1 << 15,
                                 focus = 1 << 21;
         send(Request(1, 24).u32(window_).u32(root_).u16(0).u16(0).u16(width_).u16(height_).u16(0).u16(1).u32(visual_)
                  .u32(border | gravity | events | colors)
                  .u32(0).u32(1 /* keep the top left when the size changes */)
-                 .u32(keys | buttons | motion | exposure | structure | focus | properties).u32(colormap)); // CreateWindow
+                 .u32(keys | buttons | motion | crossing | exposure | structure | focus | properties).u32(colormap)); // CreateWindow
         gc_ = new_id();
         send(Request(55).u32(gc_).u32(window_).u32(0));                       // CreateGC
         send(Request(present_, 3).u32(new_id()).u32(window_).u32(2 | 4));     // SelectInput: CompleteNotify, IdleNotify
 
-        constexpr Id string_type = 31, wm_name = 39, wm_class = 67;
+        constexpr Id string_type = 31, wm_class = 67;
         clipboard_ = atom("CLIPBOARD");
         targets_ = atom("TARGETS");
         utf8_ = atom("UTF8_STRING");
         plain_text_ = atom("text/plain;charset=utf-8");
         in_parts_ = atom("INCR");
         delete_window_ = atom("WM_DELETE_WINDOW");
-        property(window_, wm_name, string_type, options.title);
-        property(window_, atom("_NET_WM_NAME"), utf8_, options.title);
+        net_name_ = atom("_NET_WM_NAME");
+        set_title(options.title);
         property(window_, wm_class, string_type, options.app_id + '\0' + options.app_id + '\0');
         property(window_, atom("WM_PROTOCOLS"), atom_type, std::vector{delete_window_});
         send(Request(8).u32(window_)); // MapWindow
@@ -269,6 +290,7 @@ private:
     void receive(double seconds) override {
         connection_.flush();
         connection_.receive(seconds);
+        if (connection_.take_woken()) woken_ = true;
         while (connection_.size() >= 32) {
             const std::uint8_t *p = connection_.data();
             int type = p[0] & 127; // the high bit marks events from other programs
@@ -323,9 +345,20 @@ private:
         case 6: // MotionNotify
             pointer_moved(position());
             break;
+        case 7: // EnterNotify
+            pointer_moved(position());
+            break;
+        case 8: // LeaveNotify
+            pointer_left();
+            break;
+        case 9:  // FocusIn
         case 10: // FocusOut
-            release_keys();
-            composer_.reset();
+            if (type == 10) {
+                release_keys();
+                composer_.reset();
+            }
+            // Not while a window manager has the keyboard for a moment, or if it is only the pointer.
+            if ((p[8] == 0 || p[8] == 3) && p[1] < 5) focus(type == 9);
             break;
         case 12: // Expose: a part has to be drawn again, and the last frame is still there
             if (read16(p + 16) == 0 && shown_ && !waiting_) present_pixmap(shown_, 0, copy);
@@ -357,7 +390,7 @@ private:
             if (read32(p + 20) == pasted_ || read32(p + 20) == 0) answered_ = true, refused_ = read32(p + 20) == 0;
             break;
         case 33: // ClientMessage
-            if (read32(p + 12) == delete_window_) closed_ = true;
+            if (read32(p + 12) == delete_window_) close();
             break;
         case 35: // of Present
             if (read16(p + 8) == 1 && read32(p + 20) == serial_) waiting_ = false; // CompleteNotify
@@ -376,6 +409,30 @@ private:
             constexpr Vec2 steps[] = {{0, -1}, {0, 1}, {-1, 0}, {1, 0}};
             scroll(steps[number - 4]);
         }
+    }
+
+    Id make_cursor(Cursor cursor) {
+        Id id = new_id();
+        if (cursor == Cursor::hidden) {
+            Id nothing = new_id(), gc = new_id();
+            send(Request(53, 1).u32(nothing).u32(window_).u16(1).u16(1));       // CreatePixmap
+            send(Request(55).u32(gc).u32(nothing).u32(1 << 2).u32(0));         // CreateGC, for the color 0
+            send(Request(70).u32(nothing).u32(gc).u16(0).u16(0).u16(1).u16(1)); // PolyFillRectangle
+            send(Request(93).u32(id).u32(nothing).u32(nothing).u32(0).u32(0).u32(0).u32(0)); // CreateCursor
+            send(Request(60).u32(gc));      // FreeGC
+            send(Request(54).u32(nothing)); // FreePixmap
+            return id;
+        }
+        if (!cursor_font_) {
+            cursor_font_ = new_id();
+            send(Request(45).u32(cursor_font_).u16(6).u16(0).text("cursor")); // OpenFont
+        }
+        // By the order of Cursor. The sign after each one is its mask.
+        constexpr int signs[] = {68, 152, 60, 34, 52, 108, 116, 14, 12, 150, 24};
+        int sign = signs[static_cast<std::size_t>(cursor)];
+        send(Request(94).u32(id).u32(cursor_font_).u32(cursor_font_).u16(sign).u16(sign + 1)
+                 .u16(0).u16(0).u16(0).u16(0xffff).u16(0xffff).u16(0xffff)); // CreateGlyphCursor, black on white
+        return id;
     }
 
     // The clipboard. The server only knows which window owns it. That one is asked for the text,
@@ -574,7 +631,9 @@ private:
     bool answered_ = false, refused_ = false, part_arrived_ = false;
     int given_up_ = 0;
 
-    Id root_ = 0, visual_ = 0, window_ = 0, gc_ = 0, delete_window_ = 0;
+    Id root_ = 0, visual_ = 0, window_ = 0, gc_ = 0, delete_window_ = 0, net_name_ = 0;
+    Id cursor_font_ = 0, cursors_[static_cast<std::size_t>(Cursor::hidden) + 1] = {};
+    Cursor cursor_now_ = Cursor::arrow;
     bool swapped_ = false; // the server wants blue where images have red
     std::unique_ptr<SharedMemory> memory_;
     Id segment_ = 0, pixmap_ = 0;

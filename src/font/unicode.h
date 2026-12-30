@@ -19,10 +19,22 @@ enum class Bidi : std::uint8_t { L, R, AL, EN, ES, ET, AN, CS, NSM, BN, B, S, WS
 // have rules of their own.
 enum class Joining : std::uint8_t { none, left, right, both, alaph, dalath, transparent };
 
-// The roles of characters in the syllables of Indian scripts.
+// The roles of characters in the syllables of Indian scripts, Khmer and Burmese.
 enum class Role : std::uint8_t {
     other, consonant, vowel, nukta, virama, non_joiner, joiner, matra, modifier, accent, placeholder,
-    dotted_circle, register_shifter, matra_after, repha, ra, medial, symbol, with_stacker, modifier_alone
+    dotted_circle, register_shifter, matra_after, repha, ra, medial, symbol, with_stacker, modifier_alone,
+    vowel_above, vowel_below, vowel_left, vowel_right, // from here on, only in Khmer and Burmese
+    robat, khmer_sign, khmer_last,
+    asat, medial_ya, medial_ra, medial_wa, medial_ha, medial_la, tone, variation
+};
+
+// The same for scripts that share the rules of the "universal shaping engine", with the names
+// of its specification: other, base, number, halant, medial and final consonants, vowels ...
+// With them is where they go: above, below, after (post) or before (pre) the base.
+enum class Part : std::uint8_t {
+    O, B, N, GB, CGJ, SUB, H, HN, ZWNJ, WJ, R, CS, IS, Sk, G, J, SB, SE, HVM, HM, HR, RK, CMAbv, CMBlw, SMAbv, SMBlw,
+    FAbv, FBlw, FPst, FMAbv, FMBlw, FMPst, MAbv, MBlw, MPst, MPre, VAbv, VBlw, VPst, VPre, VMAbv, VMBlw, VMPst, VMPre,
+    first_after_base = FAbv, last_after_base = VMPre
 };
 
 // The places in such a syllable, in their order.
@@ -38,6 +50,7 @@ struct Character {
     Joining joining;
     Role role;
     Slot slot;
+    Part part;
     std::uint8_t picture; // an emoji: 1 if usually drawn as text, 2 if in color
 
     bool is_mark() const { return kind >= Kind::spacing_mark; }

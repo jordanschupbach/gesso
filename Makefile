@@ -39,7 +39,7 @@ BENCH = $(wildcard bench/*.cpp)
 EXAMPLES = $(wildcard examples/*.cpp)
 ARGS_weights = $(GESSO_VARIABLE_FONT)
 WINDOWS = $(wildcard examples/window/*.cpp)
-PROGRAMS = $(EXAMPLES) $(WINDOWS) tests/window/window.cpp tests/window/shared.cpp tests/gpu/gpu.cpp
+PROGRAMS = $(EXAMPLES) $(WINDOWS) tests/window/window.cpp tests/window/method.cpp tests/window/shared.cpp tests/gpu/gpu.cpp
 GPU_TESTS = $(foreach api,vulkan opengl direct3d,$(api)-software $(api)-gpu)
 
 all: $(B)-O0/gesso-test $(B)-O2/gesso-test $(B)-O2/gesso-bench $(PROGRAMS:%.cpp=$(B)-O2/%)
@@ -50,7 +50,8 @@ test-gcc: build/sanitize/run-test build/sanitize/gesso-bench $(EXAMPLES:%.cpp=bu
           $(PROGRAMS:%.cpp=build/sanitize/%)
 
 test-window: $(foreach v,$(B)-O2 build/sanitize,$(v)/window-x11-cpu $(v)/window-wayland-cpu) \
-             $(foreach r,vulkan opengl,$(B)-O2/window-x11-$(r) $(B)-O2/window-wayland-$(r))
+             $(foreach r,vulkan opengl,$(B)-O2/window-x11-$(r) $(B)-O2/window-wayland-$(r)) \
+             $(B)-O2/method build/sanitize/method
 
 # Needs real GPUs.
 test-shared: $(foreach r,vulkan opengl,$(B)-O2/shared-x11-$(r) $(B)-O2/shared-wayland-$(r))
@@ -63,7 +64,7 @@ test-fonts: test-outlines test-shaping test-bidi test-color test-variable
 test-outlines: build/sanitize/compare-fonts
 	find -L $(FONTS) -name '*.[to]t[fc]' ! -name '*ColorEmoji*' -print0 | xargs -0 -P 8 -n 1 $<
 test-shaping: build/sanitize/compare-shaping
-	find -L $(FONTS) $(GESSO_TEST_VARIABLE) -name '*.[to]t[fc]' -print0 | xargs -0 -P 8 -n 1 $< tests/font/texts.txt
+	find -L $(FONTS) $(GESSO_TEST_VARIABLE) $(GESSO_TEST_SCRIPTS) -name '*.[to]t[fc]' -print0 | xargs -0 -P 12 -n 1 $< tests/font/texts.txt $(GESSO_UNIVERSAL)/IndicShapingInvalidCluster.txt
 test-bidi: build/sanitize/compare-bidi
 	$< $(GESSO_UNICODE)
 
@@ -195,6 +196,9 @@ $(1)/gesso-test$(5) $(1)/gesso-bench$(5) $(PROGRAMS:%.cpp=$(1)/%$(5)): $(SRC:%.c
 $(1)/window-%: $(1)/tests/window/window$(5) $(if $(6),build/wine/ready)
 	RUNNER='$(6)' bash tests/window/run.sh $$< $$(subst -, ,$$*)
 
+$(1)/method: $(1)/tests/window/window$(5) $(1)/tests/window/method$(5) tests/window/method.sh
+	bash tests/window/method.sh $(1)/tests/window/window$(5) $(1)/tests/window/method$(5)
+
 $(1)/shared-%: $(1)/tests/window/shared$(5)
 	bash tests/window/shared.sh $$< $$(subst -, ,$$*)
 
@@ -237,7 +241,7 @@ FORCE:
 characters:
 	@mkdir -p build
 	g++ $(STD) $(CXXFLAGS) tests/font/characters.cpp -o build/characters
-	build/characters $(GESSO_UNICODE) > build/characters.h
+	build/characters $(GESSO_UNICODE) $(GESSO_UNIVERSAL) > build/characters.h
 	cp build/characters.h src/font/characters.h
 
 .PHONY: characters test-color test-variable test-outlines test-shaping test-bidi shaders symbols all test test-gcc test-fonts test-png test-jpeg test-keys test-window test-shared test-windows windows test-gpu test-vulkan test-opengl headers-vulkan headers-opengl check-shaders examples bench clean FORCE

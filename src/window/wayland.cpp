@@ -2,7 +2,8 @@
 //
 // A message is the id of an object, the size of the message and the number of a
 // request or event, then the arguments. The numbers are the positions in
-// wayland.xml, xdg-shell.xml, xdg-decoration-unstable-v1.xml and cursor-shape-v1.xml.
+// wayland.xml, xdg-shell.xml, xdg-decoration-unstable-v1.xml, cursor-shape-v1.xml and
+// text-input-unstable-v3.xml.
 #ifdef __linux__
 #include "window/base.h"
 #include "window/connection.h"
@@ -69,6 +70,29 @@ constexpr std::string_view text_types[] = {"text/plain;charset=utf-8", "UTF8_STR
 
 class Wayland : public Base {
 public:
+    void set_title(const std::string &title) override {
+        request(toplevel_, 2, title.substr(0, 1000));
+        connection_.flush();
+    }
+    void set_cursor(Cursor cursor) override {
+        if (cursor == cursor_now_) return;
+        cursor_now_ = cursor;
+        if (over_window_) show_cursor();
+        connection_.flush();
+    }
+    void set_text_input(std::optional<Rect> cursor) override {
+        if (cursor == std::nullopt ? !text_cursor_ : text_cursor_ && cursor->corner == text_cursor_->corner && cursor->size == text_cursor_->size) return;
+        const bool changes = cursor.has_value() != text_cursor_.has_value();
+        text_cursor_ = cursor;
+        if (types_here_) tell_method(changes);
+        connection_.flush();
+    }
+    void wake() override { connection_.wake(); }
+    std::vector<int> files() const override { return {connection_.socket(), connection_.waker()}; }
+    double idle_for() const override {
+        return repeating_ ? std::max(std::chrono::duration<double>(next_repeat_ - Clock::now()).count(), 0.0) : 1e9;
+    }
+
     explicit Wayland(const WindowOptions &options)
         : connection_(socket_path()), logical_width_(options.width), logical_height_(options.height) {
         request(display_, 1, registry_ = new_id()); // wl_display.get_registry
@@ -81,7 +105,7 @@ public:
         request(compositor_, 0, surface_ = new_id());              // wl_compositor.create_surface
         request(shell_, 2, shell_surface_ = new_id(), surface_);   // xdg_wm_base.get_xdg_surface
         request(shell_surface_, 1, toplevel_ = new_id());          // xdg_surface.get_toplevel
-        request(toplevel_, 2, options.title.substr(0, 1000));      // set_title
+        set_title(options.title);
         request(toplevel_, 3, options.app_id.substr(0, 1000));     // set_app_id
         if (decorations_) {                                        // else there is no title bar
             Id decoration = new_id();
@@ -155,6 +179,7 @@ private:
         connection_.flush();
         if (repeating_) seconds = std::clamp(std::chrono::duration<double>(next_repeat_ - Clock::now()).count(), 0.0, seconds);
         connection_.receive(seconds);
+        if (connection_.take_woken()) woken_ = true;
         while (connection_.size() >= 8) {
             std::uint32_t head[2];
             std::memcpy(head, connection_.data(), 8);
@@ -197,7 +222,7 @@ private:
                 int width = args.number(), height = args.number();
                 if (width > 0) logical_width_ = width;
                 if (height > 0) logical_height_ = height;
-            } else if (event == 1) closed_ = true;
+            } else if (event == 1) close();
         } else if (object == shell_surface_) {
             configure_ = args.word();
             ready_ = true;
@@ -219,6 +244,8 @@ private:
             pointer_event(event, args);
         } else if (object == keyboard_) {
             keyboard_event(event, args);
+        } else if (object == text_input_) {
+            text_input_event(event, args);
         } else if (object == data_device_) {
             data_device_event(event, args);
         } else if (object == gpu_feedback_) {
@@ -266,6 +293,8 @@ private:
             shared_images_ = bind(name, interface, 4);
             request(shared_images_, 2, gpu_feedback_ = new_id()); // get_default_feedback
         } else if (interface == "wl_data_device_manager") data_devices_ = bind(name, interface, 1);
+        else if (interface == "zwp_text_input_manager_v3") text_inputs_ = bind(name, interface, 1);
+        if (seat_ && text_inputs_ && !text_input_) request(text_inputs_, 1, text_input_ = new_id(), seat_);
         if (seat_ && data_devices_ && !data_device_) request(data_devices_, 1, data_device_ = new_id(), seat_);
     }
 
@@ -278,6 +307,7 @@ private:
             if (cursor_) request(cursor_, 0);
             if (seat_version_ >= 3) request(pointer_, 1);
             pointer_ = cursor_ = 0;
+            over_window_ = false;
         }
         if (has_keyboard && !keyboard_) request(seat_, 1, keyboard_ = new_id());
         else if (!has_keyboard && keyboard_) {
@@ -297,7 +327,7 @@ private:
                 n = std::max<ssize_t>(pread(file, layout.data() + size, layout.size() - size, static_cast<off_t>(size)), 0);
             if (file >= 0) close(file);
             keymap_ = Keymap::parse(std::string_view(layout).substr(0, std::min(size, layout.find('\0'))));
-        } else if (event == 1) serial_ = args.word(); // enter
+        } else if (event == 1) serial_ = args.word(), focus(true); // enter
         else if (event == 2) keyboard_left();
         else if (event == 3) { // key
             serial_ = args.word(), args.word();
@@ -321,11 +351,43 @@ private:
         repeating_ = 0;
         composer_.reset();
         release_keys();
+        focus(false);
     }
     static std::size_t x11_number(int code) { return static_cast<std::size_t>(code) + 8; }
     void type(int code) {
         key(code, true, keymap_.shortcut(x11_number(code), group_));
         text(composer_.add(keymap_.typed(x11_number(code), mods_, group_)));
+    }
+
+    // The input method. All that it sends belongs together until `done`, and so does what it is
+    // told until the commit.
+    void tell_method(bool changes) {
+        if (changes) request(text_input_, text_cursor_ ? 1 : 2); // enable or disable
+        if (text_cursor_) {
+            const float s = scale();
+            request(text_input_, 5, 0u, 0u); // set_content_type: normal text
+            request(text_input_, 6, static_cast<int>(text_cursor_->corner.x / s), static_cast<int>(text_cursor_->corner.y / s),
+                    std::max(static_cast<int>(text_cursor_->size.x / s), 1), std::max(static_cast<int>(text_cursor_->size.y / s), 1)); // set_cursor_rectangle
+        } else composition("", -1);
+        request(text_input_, 7); // commit
+    }
+    void text_input_event(std::uint32_t event, Arguments args) {
+        if (event == 0) { // enter
+            types_here_ = true;
+            if (text_cursor_) tell_method(true);
+        } else if (event == 1) { // leave
+            if (text_cursor_) request(text_input_, 2), request(text_input_, 7);
+            types_here_ = false;
+            composition("", -1);
+        } else if (event == 2) { // preedit_string
+            composed_ = args.string();
+            composed_cursor_ = args.number();
+        } else if (event == 3) finished_ = args.string(); // commit_string
+        else if (event == 5 && text_cursor_) {            // done
+            if (!finished_.empty()) composition("", -1), text(finished_);
+            composition(composed_, composed_cursor_);
+        }
+        if (event == 5) composed_.clear(), finished_.clear(), composed_cursor_ = -1;
     }
 
     // Wayland leaves it to programs to repeat a key that is held.
@@ -340,10 +402,14 @@ private:
 
     void pointer_event(std::uint32_t event, Arguments args) {
         if (event == 0) { // enter: the window has to choose the cursor each time
-            std::uint32_t serial = args.word();
+            pointer_serial_ = args.word();
             args.word();
-            if (cursor_) request(cursor_, 1, serial, 1u); // the default one
+            over_window_ = true;
+            show_cursor();
             move_pointer(args);
+        } else if (event == 1) { // leave
+            over_window_ = false;
+            pointer_left();
         } else if (event == 2) {
             args.word();
             move_pointer(args);
@@ -361,6 +427,12 @@ private:
             float &axis = args.word() ? steps_.x : steps_.y;
             axis += static_cast<float>(args.number());
         } else if (event == 5) end_scroll(); // frame: the end of what belongs together
+    }
+
+    void show_cursor() {
+        constexpr std::uint32_t shapes[] = {1, 9, 4, 8, 13, 26, 27, 29, 28, 6, 15}; // by the order of Cursor
+        if (cursor_now_ == Cursor::hidden) request(pointer_, 0, pointer_serial_, 0u, 0, 0); // set_cursor: nothing
+        else if (cursor_) request(cursor_, 1, pointer_serial_, shapes[static_cast<std::size_t>(cursor_now_)]);
     }
 
     void move_pointer(Arguments args) {
@@ -555,9 +627,17 @@ private:
     Id surface_ = 0, shell_surface_ = 0, toplevel_ = 0, frame_callback_ = 0;
     Id pointer_ = 0, cursor_ = 0, keyboard_ = 0;
     Id data_devices_ = 0, data_device_ = 0, selection_ = 0, dragged_ = 0;
+    Id text_inputs_ = 0, text_input_ = 0;
+    std::optional<Rect> text_cursor_;
+    bool types_here_ = false; // whether the input method belongs to this window now
+    std::string composed_, finished_; // until `done`
+    int composed_cursor_ = -1;
     std::vector<Source> sources_; // the last one is on the clipboard, if there is any
     std::vector<Offer> offers_;
     std::uint32_t serial_ = 0; // of the last key or button
+    std::uint32_t pointer_serial_ = 0; // of when the pointer came
+    bool over_window_ = false;
+    Cursor cursor_now_ = Cursor::arrow;
     using Clock = std::chrono::steady_clock;
     Keymap keymap_;
     Composer composer_;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace gesso::window {
@@ -27,9 +28,14 @@ public:
     int take_file(); // the first one that arrived, for the caller to close, or -1
     bool closed() const { return closed_; } // by the server
 
+    void wake(); // makes receive() return; from any thread
+    bool take_woken() { return std::exchange(woken_, false); }
+    int socket() const { return socket_; }
+    int waker() const { return waker_; }
+
 private:
-    int socket_;
-    bool closed_ = false;
+    int socket_, waker_;
+    bool closed_ = false, woken_ = false;
     std::vector<std::uint8_t> in_, out_;
     std::vector<int> files_;
     std::size_t used_ = 0; // of in_

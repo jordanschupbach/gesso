@@ -364,13 +364,14 @@ void find_syllables(Items &all) {
     }
 }
 
-void insert_circles(Items &all, int circle) {
+void insert_circles(const Plan &plan, Items &all, int circle) {
+    auto is_reph = [&](const Item &i) { return plan.way == Plan::Way::universal ? i.part == Part::R : i.role == Role::repha; };
     std::uint32_t last = 0;
     for (std::size_t i = 0; i < all.size(); i++) {
         Item item = all[i];
         if ((item.syllable & 3) != broken || item.syllable == last) continue;
         last = item.syllable;
-        while (i < all.size() && all[i].syllable == last && all[i].role == Role::repha) i++;
+        while (i < all.size() && all[i].syllable == last && is_reph(all[i])) i++;
         Item c;
         c.glyph = circle;
         c.character = 0x25cc;
@@ -378,6 +379,7 @@ void insert_circles(Items &all, int circle) {
         c.features = item.features;
         c.syllable = last;
         c.role = Role::dotted_circle;
+        c.part = Part::B;
         c.slot = Slot::end;
         all.insert(i, c);
     }

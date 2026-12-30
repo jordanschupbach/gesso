@@ -9,7 +9,7 @@ Character about(char32_t c) {
     const CharacterRange &r = *(std::upper_bound(std::begin(character_ranges), std::end(character_ranges), c,
                                                  [](char32_t x, const CharacterRange &range) { return x < range.first; }) - 1);
     return {tag(script_names[r.script]), static_cast<Kind>(r.kind), r.combining, static_cast<Bidi>(r.bidi),
-            static_cast<Joining>(r.joining), static_cast<Role>(r.role), static_cast<Slot>(r.slot), r.picture};
+            static_cast<Joining>(r.joining), static_cast<Role>(r.role), static_cast<Slot>(r.slot), static_cast<Part>(r.part), r.picture};
 }
 
 bool is_ignorable(char32_t c) {

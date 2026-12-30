@@ -178,6 +178,7 @@ Layout::Layout(Bytes gdef, Bytes gsub, Bytes gpos, int glyphs, const Place &plac
     }
     Bytes classes = gdef.follow(4);
     has_classes = static_cast<bool>(classes);
+    has_positioning = gpos.u16(0) != 0;
     if (gdef.u16(2) >= 2) mark_sets_ = gdef.follow(12);
     long limit = 1000000; // ranges must not overlap, but in damaged files they do
     each_class(classes, [&](int first, int last, int c) {
@@ -503,7 +504,14 @@ struct Applier::Rule {
 };
 
 // Calls visit(rule) for the rules about this glyph until it returns true.
-template <class Rule, class Visit> static bool each_rule(Bytes t, int glyph, bool chained, Visit visit) {
+// The glyphs around the one that rules are about, where these are certain. Some fonts have
+// hundreds of rules for a glyph, and nearly all are ruled out by these two.
+struct Neighbors {
+    static constexpr int unknown = -2, none = -1;
+    int before = unknown, after = unknown;
+};
+
+template <class Rule, class Visit> static bool each_rule(Bytes t, int glyph, bool chained, Neighbors around, Visit visit) {
     int format = t.u16(0);
     Rule rule(t, format);
     if (format == 3) {
@@ -520,10 +528,22 @@ template <class Rule, class Visit> static bool each_rule(Bytes t, int glyph, boo
         place = class_of(rule.input_classes, glyph);
         sets = chained ? 10 : 6;
     }
+    auto value = [&](Bytes classes, int neighbor) { return format == 2 && neighbor >= 0 ? class_of(classes, neighbor) : neighbor; }; // as in the rules
+    const int before = value(rule.before_classes, around.before), input = value(rule.input_classes, around.after), after = value(rule.after_classes, around.after);
+    auto ruled_out = [](int there, int wanted) { return there != Neighbors::unknown && there != wanted; };
     Bytes set = place < t.u16(sets) ? t.follow(sets + 2 + 2 * index(place)) : Bytes{};
     for (int i = 0, n = set.u16(0); i < n; i++) {
         Bytes r = set.follow(2 + 2 * index(i));
         if (!r) continue;
+        std::size_t at = 0;
+        if (chained) {
+            int count = r.u16(0);
+            if (count && ruled_out(before, r.u16(2))) continue;
+            at = 2 + 2 * index(count);
+        }
+        int count = r.u16(at);
+        if (count > 1 && ruled_out(input, r.u16(at + (chained ? 2 : 4)))) continue;
+        if (chained && count == 1 && r.u16(at + 2) && ruled_out(after, r.u16(at + 4))) continue;
         rule.read(r, chained);
         if (visit(rule)) return true;
     }
@@ -531,7 +551,14 @@ template <class Rule, class Visit> static bool each_rule(Bytes t, int glyph, boo
 }
 
 bool Applier::apply_context(Bytes t, int, bool chained) {
-    return each_rule<Rule>(t, items_[at_].glyph, chained, [&](const Rule &rule) { return budget_-- > 0 && apply_rule(rule); });
+    Neighbors around;
+    auto look = [&](int step) {
+        for (std::size_t i = at_ + static_cast<std::size_t>(step); i < items_.size(); i += static_cast<std::size_t>(step))
+            if (!ignores(items_[i], flags_)) return items_[i].invisible & Item::ignorable ? +Neighbors::unknown : items_[i].glyph;
+        return +Neighbors::none;
+    };
+    if (t.u16(0) != 3) around = {look(-1), look(1)};
+    return each_rule<Rule>(t, items_[at_].glyph, chained, around, [&](const Rule &rule) { return budget_-- > 0 && apply_rule(rule); });
 }
 
 bool Applier::apply_rule(const Rule &rule) {
@@ -582,7 +609,7 @@ bool Applier::would_replace(const Layout &layout, int number, const int *glyphs,
     for (const Table &t : lookup.tables) {
         if (!t.glyphs.has(glyphs[0])) continue;
         if (t.type == 5 || t.type == 6) {
-            if (each_rule<Rule>(t.data, glyphs[0], t.type == 6, [&](const Rule &r) {
+            if (each_rule<Rule>(t.data, glyphs[0], t.type == 6, {}, [&](const Rule &r) {
                     bool same = r.input_count == count && !(alone && (r.before_count || r.after_count));
                     for (int i = 1; same && i < count; i++) same = r.fits_input(glyphs[i], i);
                     return same;

@@ -1,4 +1,4 @@
-// Text in Arabic, Hebrew and Hindi, ligatures, what a text field needs, and emoji.
+// Text in Arabic, Hebrew, Hindi, Thai and others, ligatures, what a text field needs, and emoji.
 // Letters that the font does not have come from others.
 #include "gesso.h"
 #include <cstdio>
@@ -39,12 +39,16 @@ int main(int argc, char **argv) try {
     scene.text(font, "नमस्ते, हिन्दी: क्षत्रिय, कर्म, विद्यार्थी", {left, 390}, 40, ink);
     scene.text(font, "from right to left: 1, 2, 3", {left, 430}, 16, faint, {}, Direction::right_to_left);
 
-    // Emoji are in color, but some of them only if a character after them says so, or not at all.
-    scene.text(font, "😀🚀🌍🎸 👍👍🏽👍🏿 👩‍💻🏳️‍🌈🇧🇷", {left, 500}, 44, ink);
-    scene.text(font, "❤ ❤️ ☎ ☎️ 1 1️⃣ 😀︎", {left, 555}, 32, ink);
-    scene.text(font, "half 🌈🍕", {460, 555}, 32, rgb(0x22303c, 0.5f));
+    // Thai, Khmer, Burmese, Sinhala and Tibetan: signs go above, below and before their letters.
+    scene.text(font, "น้ำใจ ผู้ใหญ่  ភាសាខ្មែរ ស្ត្រី  မြန်မာ အင်္ဂလိပ်", {left, 495}, 34, ink);
+    scene.text(font, "ශ්‍රී ලංකාව  བཀྲ་ཤིས་བདེ་ལེགས།", {left, 555}, 34, ink);
 
-    Image image(840, 590, rgb(0xfaf6ee));
+    // Emoji are in color, but some of them only if a character after them says so, or not at all.
+    scene.text(font, "😀🚀🌍🎸 👍👍🏽👍🏿 👩‍💻🏳️‍🌈🇧🇷", {left, 635}, 44, ink);
+    scene.text(font, "❤ ❤️ ☎ ☎️ 1 1️⃣ 😀︎", {left, 690}, 32, ink);
+    scene.text(font, "half 🌈🍕", {460, 690}, 32, rgb(0x22303c, 0.5f));
+
+    Image image(840, 725, rgb(0xfaf6ee));
     cpu_renderer()->render(scene, image);
     return image.save_png(argc > 1 ? argv[1] : "scripts.png") ? 0 : 1;
 } catch (const std::runtime_error &e) {
