@@ -5,10 +5,12 @@
 #include "window/base.h"
 #include "window/connection.h"
 #include "window/keymap.h"
+#include "window/xim.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
@@ -103,7 +105,7 @@ std::string cookie(const std::string &display) {
     return {};
 }
 
-class X11 : public Base {
+class X11 : public Base, Xim::Link {
 public:
     void set_title(const std::string &title) override {
         constexpr Id string_type = 31, wm_name = 39;
@@ -123,6 +125,14 @@ public:
         connection_.flush();
     }
 
+    void set_text_input(std::optional<Rect> cursor) override {
+        std::optional<std::array<std::int16_t, 2>> below; // where the suggestions can begin
+        if (cursor) below = {static_cast<std::int16_t>(cursor->corner.x), static_cast<std::int16_t>(cursor->corner.y + cursor->size.y)};
+        method_.set_cursor(below);
+        connection_.flush();
+    }
+    double idle_for() const override { return method_.idle_for(); }
+
     void wake() override { connection_.wake(); }
     std::vector<int> files() const override { return {connection_.socket(), connection_.waker()}; }
 
@@ -140,6 +150,7 @@ public:
         Id colormap = new_id();
         send(Request(78, 0).u32(colormap).u32(root_).u32(visual_));  // CreateColormap
         window_ = new_id();
+        method_.set_window(window_);
         constexpr std::uint32_t border = 1 << 3, gravity = 1 << 4, events = 1 << 11, colors = 1 << 13;
         constexpr std::uint32_t keys = 1 | 2, buttons = 4 | 8, motion = 1 << 6, crossing = 1 << 4 | 1 << 5, exposure = 1 << 15,
                                 focus = 1 << 21;
@@ -255,7 +266,7 @@ private:
         return r[8] ? r[9] : 0;
     }
 
-    Id atom(std::string_view name) {
+    Id atom(std::string_view name) override {
         return read32(&reply(Request(16).u16(static_cast<int>(name.size())).u16(0).text(name))[8]); // InternAtom
     }
 
@@ -289,7 +300,7 @@ private:
 
     void receive(double seconds) override {
         connection_.flush();
-        connection_.receive(seconds);
+        connection_.receive(std::min(seconds, method_.idle_for()));
         if (connection_.take_woken()) woken_ = true;
         while (connection_.size() >= 32) {
             const std::uint8_t *p = connection_.data();
@@ -302,12 +313,53 @@ private:
                 if (keymap_sequence_ && read16(p + 2) == (keymap_sequence_ & 0xffff)) {
                     keymap_ = Keymap::read(p, size);
                     keymap_sequence_ = 0;
+                } else if (!fetches_.empty() && read16(p + 2) == (fetches_.front() & 0xffff)) {
+                    fetches_.pop_front();
+                    method_.fetched(p + 32, std::min<std::size_t>(read32(p + 16), size - 32));
                 } else if (read16(p + 2) == (sequence_ & 0xffff)) answer_.assign(p, p + size);
             } else event(type, p);
             connection_.consume(size);
         }
         if (connection_.closed()) closed_ = true;
+        method_.give_up_if_late();
         connection_.flush();
+    }
+
+    // For the input method.
+    Id owner(Id selection) override { return read32(&reply(Request(23).u32(selection))[8]); } // GetSelectionOwner
+    std::vector<Id> atoms_of_root(Id name) override {
+        Bytes r = reply(Request(20, 0).u32(root_).u32(name).u32(atom_type).u32(0).u32(1024)); // GetProperty
+        std::vector<Id> all(r[1] == 32 ? read32(&r[16]) : 0);
+        for (std::size_t i = 0; i < all.size(); i++) all[i] = read32(&r[32 + 4 * i]);
+        return all;
+    }
+    void message(Id to, Id type, int format, const std::array<std::uint8_t, 20> &data) override {
+        Request request(25); // SendEvent: ClientMessage
+        request.u32(to).u32(0).u8(33).u8(format).u16(0).u32(to).u32(type);
+        for (std::uint8_t byte : data) request.u8(byte);
+        send(request);
+    }
+    void append(Id window, Id name, const Bytes &data) override {
+        constexpr Id string_type = 31;
+        send(Request(18, 2).u32(window).u32(name).u32(string_type).u32(8).u32(static_cast<std::uint32_t>(data.size()))
+                 .text({reinterpret_cast<const char *>(data.data()), data.size()})); // ChangeProperty
+    }
+    void fetch(Id name) override {
+        send(Request(20, 1).u32(window_).u32(name).u32(0).u32(0).u32(0x1fffffff)); // GetProperty, which deletes it
+        fetches_.push_back(sequence_);
+    }
+    void watch(Id window) override { watch(window, structure); }
+    void key(const Xim::KeyEvent &event) override { key_event(event.data()); }
+    void typed(const std::string &s) override { text(s); }
+    void composed(const std::string &s, int cursor) override { composition(s, cursor); }
+
+    void key_event(const std::uint8_t *p) {
+        const int code = p[1] - 8; // X11 adds 8 to the numbers of Linux
+        if (code < 0) return;      // from an input method
+        if ((p[0] & 127) == 3) return Base::key(code, false);
+        std::uint32_t state = read16(p + 28); // modifiers, mouse buttons, and the group
+        Base::key(code, true, keymap_.shortcut(p[1], state >> 13 & 3));
+        text(composer_.add(keymap_.typed(p[1], state & 0xff, state >> 13 & 3)));
     }
 
     void error(const std::uint8_t *p) {
@@ -330,12 +382,7 @@ private:
         switch (type) {
         case 2: // KeyPress
         case 3: // KeyRelease
-            if (type == 3) key(p[1] - 8, false); // X11 adds 8 to the numbers of Linux
-            else {
-                std::uint32_t state = read16(p + 28); // modifiers, mouse buttons, and the group
-                key(p[1] - 8, true, keymap_.shortcut(p[1], state >> 13 & 3));
-                text(composer_.add(keymap_.typed(p[1], state & 0xff, state >> 13 & 3)));
-            }
+            if (!method_.filter(read<Xim::KeyEvent>(p))) key_event(p);
             break;
         case 4: // ButtonPress
         case 5: // ButtonRelease
@@ -358,13 +405,14 @@ private:
                 composer_.reset();
             }
             // Not while a window manager has the keyboard for a moment, or if it is only the pointer.
-            if ((p[8] == 0 || p[8] == 3) && p[1] < 5) focus(type == 9);
+            if ((p[8] == 0 || p[8] == 3) && p[1] < 5) focus(type == 9), method_.focus(type == 9);
             break;
         case 12: // Expose: a part has to be drawn again, and the last frame is still there
             if (read16(p + 16) == 0 && shown_ && !waiting_) present_pixmap(shown_, 0, copy);
             break;
         case 17: // DestroyNotify
             std::erase_if(transfers_, [&](const Transfer &t) { return t.window == read32(p + 8); });
+            method_.gone(read32(p + 8));
             break;
         case 19: // MapNotify; other windows tell this too while they get the clipboard
             if (read32(p + 4) == window_) ready_ = true;
@@ -390,7 +438,7 @@ private:
             if (read32(p + 20) == pasted_ || read32(p + 20) == 0) answered_ = true, refused_ = read32(p + 20) == 0;
             break;
         case 33: // ClientMessage
-            if (read32(p + 12) == delete_window_) close();
+            if (!method_.message(read32(p + 8), p[1], p + 12) && read32(p + 12) == delete_window_) user_closes();
             break;
         case 35: // of Present
             if (read16(p + 8) == 1 && read32(p + 20) == serial_) waiting_ = false; // CompleteNotify
@@ -614,6 +662,8 @@ private:
     Keymap keymap_;
     std::uint32_t keymap_sequence_ = 0; // of the request for it, until the answer comes
     Composer composer_;
+    Xim method_{*this};
+    std::deque<std::uint32_t> fetches_; // the numbers of its requests for properties
 
     static constexpr Id atom_type = 4;
     static constexpr std::uint32_t structure = 1 << 17, properties = 1 << 22; // kinds of events

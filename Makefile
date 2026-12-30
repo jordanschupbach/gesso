@@ -51,7 +51,7 @@ test-gcc: build/sanitize/run-test build/sanitize/gesso-bench $(EXAMPLES:%.cpp=bu
 
 test-window: $(foreach v,$(B)-O2 build/sanitize,$(v)/window-x11-cpu $(v)/window-wayland-cpu) \
              $(foreach r,vulkan opengl,$(B)-O2/window-x11-$(r) $(B)-O2/window-wayland-$(r)) \
-             $(B)-O2/method build/sanitize/method
+             $(foreach v,$(B)-O2 build/sanitize,$(v)/method $(v)/method-x11)
 
 # Needs real GPUs.
 test-shared: $(foreach r,vulkan opengl,$(B)-O2/shared-x11-$(r) $(B)-O2/shared-wayland-$(r))
@@ -198,6 +198,8 @@ $(1)/window-%: $(1)/tests/window/window$(5) $(if $(6),build/wine/ready)
 
 $(1)/method: $(1)/tests/window/window$(5) $(1)/tests/window/method$(5) tests/window/method.sh
 	bash tests/window/method.sh $(1)/tests/window/window$(5) $(1)/tests/window/method$(5)
+$(1)/method-x11: $(1)/tests/window/window$(5) tests/window/method_x11.sh
+	bash tests/window/method_x11.sh $(1)/tests/window/window$(5)
 
 $(1)/shared-%: $(1)/tests/window/shared$(5)
 	bash tests/window/shared.sh $$< $$(subst -, ,$$*)

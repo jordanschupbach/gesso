@@ -182,7 +182,7 @@ void Base::scroll(Vec2 steps) {
     incoming_.push_back({.type = Event::Type::scroll, .position = position_, .scroll = steps});
 }
 
-void Base::close() {
+void Base::user_closes() {
     if (asks_to_close_) incoming_.push_back({.type = Event::Type::close});
     else closed_ = true;
 }

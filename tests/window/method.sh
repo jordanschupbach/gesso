@@ -30,4 +30,12 @@ pids+=($!)
 pids+=($!)
 until_ok grep -qx 'text 日本' "$tmp/log" || fail "no text"
 [ "$(grep -E '^(text|composition)' "$tmp/log")" = $'composition 日ほ 3\ncomposition  -1\ntext 日本' ] || fail "wrong events"
+closes() { # each time only once if it works
+    swaymsg --socket "$(echo "$tmp"/sway-ipc.*)" '[title="gesso test"] kill' > /dev/null
+    for ((n = 0; n < 40; n++)); do grep -qx "$1" "$tmp/log" && return; sleep 0.05; done
+    return 1
+}
+until_ok closes "asks to close" || fail "it does not ask before it closes"
+grep -qx closed "$tmp/log" && fail "it closes although it asks"
+until_ok closes closed || fail "it does not close"
 echo "input method on wayland: ok"

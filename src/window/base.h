@@ -76,7 +76,7 @@ protected:
     void pointer_moved(Vec2 position);
     void button(Button button, bool down);
     void scroll(Vec2 steps);
-    void close(); // the user wants that
+    void user_closes();
 
     // Set by the messages of the server:
     int width_ = 0, height_ = 0; // for the next frame, in pixels

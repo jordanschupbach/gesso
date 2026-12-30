@@ -130,6 +130,10 @@ public:
         }
         PostMessageW(window_, change_text_input, 0, 0);
     }
+    void set_object(std::function<std::intptr_t(void *, std::uintptr_t, std::intptr_t)> answer) override {
+        std::lock_guard lock(mutex_);
+        object_ = std::make_shared<const decltype(answer)>(std::move(answer));
+    }
     void wake() override {
         post([this] { woken_ = true; });
     }
@@ -343,7 +347,15 @@ private:
         }
         case destroy_surface: DestroyWindow(reinterpret_cast<HWND>(l)); return 0;
         case WM_DESTROY: PostQuitMessage(0); return 0;
-        case WM_CLOSE: post([this] { close(); }); return 0;
+        case WM_CLOSE: post([this] { user_closes(); }); return 0;
+        case WM_GETOBJECT: {
+            std::unique_lock lock(mutex_);
+            const auto answer = object_;
+            lock.unlock();
+            const LRESULT object = answer && *answer ? (*answer)(window, w, l) : 0;
+            if (object) return object;
+            break;
+        }
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: paint(window); return 0;
         case WM_SIZE:
@@ -631,6 +643,7 @@ private:
     HWND window_ = nullptr;
     DWORD error_ = 0;
     std::optional<Rect> text_cursor_;
+    std::shared_ptr<const std::function<std::intptr_t(void *, std::uintptr_t, std::intptr_t)>> object_;
     std::vector<std::uint32_t> front_; // what the window shows
     int front_width_ = 0, front_height_ = 0;
     bool new_ = false;     // whether that was not painted yet

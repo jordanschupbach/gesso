@@ -9,6 +9,7 @@
 //     }
 #pragma once
 #include "gesso.h"
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -103,8 +104,14 @@ public:
     // For input methods, with which people write Chinese or Japanese for example: where the text
     // cursor is, in pixels of the frame, so that suggestions appear next to it. Without a value,
     // the user is not typing text, and keys are only keys. Programs that never call this get
-    // finished text only. There is no support for input methods on X11 yet.
+    // finished text only. On X11, this is for input methods that know XIM, as fcitx5 and ibus do.
     virtual void set_text_input(std::optional<Rect>) {}
+
+    // For screen readers on Windows, which ask the window for an object: answers its message
+    // WM_GETOBJECT, whose parameters it gets after the HWND. 0 leaves that to the system. It is
+    // called in the thread of the window, which is not that of the program, and may not wait for the
+    // latter. Other systems do this in other ways, without the window.
+    virtual void set_object(std::function<std::intptr_t(void *window, std::uintptr_t, std::intptr_t)>) {}
 
     // Makes next_event() return, also if there is no event, now or the next time that it is
     // called. Of all functions here, only this one can be called from other threads.

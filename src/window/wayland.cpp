@@ -222,7 +222,7 @@ private:
                 int width = args.number(), height = args.number();
                 if (width > 0) logical_width_ = width;
                 if (height > 0) logical_height_ = height;
-            } else if (event == 1) close();
+            } else if (event == 1) user_closes();
         } else if (object == shell_surface_) {
             configure_ = args.word();
             ready_ = true;

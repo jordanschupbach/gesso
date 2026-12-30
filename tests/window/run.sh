@@ -284,7 +284,9 @@ if [ "$backend" = wayland ]; then expect "windows 1"; else expect "windows 2"; f
 sleep 0.2
 [ "$backend" = x11 ] && xdotool search --name "gesso test" windowfocus
 
-if [ "$backend" = windows ]; then # for Wayland there is method.sh
+if [ "$backend" = windows ]; then # for the others there are method.sh and method_x11.sh
+    press 67
+    expect "object 0 12 0"
     press 69
     expect "composition 日ほ 6" # Wine puts the cursor at the end
     expect "composition  -1"
@@ -303,11 +305,19 @@ for key in "74 563412" "75 214365"; do
     colors $width $height
 done
 
-if [ "$backend" != wayland ]; then
+if [ "$backend" != wayland ]; then # for which method.sh does this
+    press 68
     xdotool search --name "gesso test" windowsize 400 300
     expect "resize 400 300"
     colors 400 300
     [ "$backend" = x11 ] && { jwm -display "$DISPLAY" > "$tmp/jwm" 2>&1 & pids+=($!); }
+    asks() { # only once if it works, since the second time closes the window
+        xdotool search --name "gesso test" windowquit
+        for ((n = 0; n < 40; n++)); do logged "asks to close" && return; sleep 0.05; done
+        return 1
+    } 2> /dev/null
+    until_ok asks || fail "it does not ask before it closes"
+    logged closed && fail "it closes although it asks"
     managed() { xdotool search --name "gesso test" windowquit; logged closed; } 2> /dev/null
     until_ok managed || fail "it does not close"
 else

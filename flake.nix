@@ -41,6 +41,8 @@
           pkgs.xvfb
           pkgs.weston
           pkgs.sway-unwrapped # which has input methods
+          pkgs.fcitx5 # an input method for X11
+          pkgs.xprop
           pkgs.xwayland # for `make test-shared`
           pkgs.xdotool
           pkgs.jwm # a window manager, which closes windows

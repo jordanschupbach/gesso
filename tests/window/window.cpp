@@ -3,7 +3,8 @@
 // F8 lets other renderers draw first, and then the CPU; F9 the same, and then again the first one.
 // F10 shows every cursor and changes the title, F11 wakes the window from another thread, and F12
 // opens a second window and waits for both. F3 begins to type text, with an input method, and F4
-// ends that; with a second argument it types text from the start.
+// ends that. F2 lets the window ask before it closes, once. With a second argument it types text
+// and asks from the start. F1 lets it answer screen readers, on Windows.
 #include "gesso_window.h"
 #include "gpu/library.h"
 #include "window/base.h"
@@ -87,7 +88,7 @@ int main(int argc, char **argv) {
     auto cpu = cpu_renderer(), other = best_renderer();
     Renderer *last = renderer.get();
     bool wakes = false;
-    if (argc > 2) window->set_text_input(Rect{{40, 50}, {1, 20}});
+    if (argc > 2) window->set_text_input(Rect{{40, 50}, {1, 20}}), window->set_close_events(true);
     while (left ? window->next_frame() : window->next_event()) {
         bool changed = false;
         if (wakes && window->events().empty()) std::printf("woken\n"), wakes = false;
@@ -123,6 +124,17 @@ int main(int argc, char **argv) {
                 if (e.key == Key::f12) std::printf("windows %d\n", two_windows(*window, *renderer)), changed = true;
                 if (e.key == Key::f3) window->set_text_input(Rect{{40, 50}, {1, 20}}), compose();
                 if (e.key == Key::f4) window->set_text_input({});
+                if (e.key == Key::f2) window->set_close_events(true);
+#ifdef _WIN32
+                if (e.key == Key::f1) { // for this message, 0 is what the system answers
+                    HWND hwnd = FindWindowW(L"gesso", nullptr);
+                    std::printf("object %d", static_cast<int>(SendMessageW(hwnd, WM_GETOBJECT, 1, 2)));
+                    window->set_object([=](void *w, std::uintptr_t a, std::intptr_t b) { return w == hwnd ? static_cast<std::intptr_t>(a * 10) + b : -1; });
+                    std::printf(" %d", static_cast<int>(SendMessageW(hwnd, WM_GETOBJECT, 1, 2)));
+                    window->set_object({});
+                    std::printf(" %d\n", static_cast<int>(SendMessageW(hwnd, WM_GETOBJECT, 1, 2)));
+                }
+#endif
                 break;
             case Event::Type::key_repeat: std::printf("key_repeat %d\n", static_cast<int>(e.key)); break;
             case Event::Type::text: std::printf("text %s\n", e.text.c_str()); break;
@@ -135,6 +147,10 @@ int main(int argc, char **argv) {
             case Event::Type::pointer_leave: std::printf("leave\n"); break;
             case Event::Type::focus_in: std::printf("focus\n"); break;
             case Event::Type::focus_out: std::printf("no focus\n"); break;
+            case Event::Type::close: // the next time, it closes
+                std::printf("asks to close\n");
+                window->set_close_events(false);
+                break;
             }
         }
         if (changed) {
